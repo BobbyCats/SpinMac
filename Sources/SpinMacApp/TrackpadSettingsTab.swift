@@ -46,6 +46,7 @@ struct TrackpadSettingsTab: View {
                 Toggle(l10n.t("settings.trackpad.remapScroll"), isOn: $coordinator.trackpadConfig.remapScroll)
                 Toggle(l10n.t("settings.trackpad.remapPageSwipes"), isOn: $coordinator.trackpadConfig.remapPageSwipes)
                 Toggle(l10n.t("settings.trackpad.remapDockSwipes"), isOn: $coordinator.trackpadConfig.remapDockSwipes)
+                Toggle(l10n.t("settings.trackpad.suppressRotatedZoom"), isOn: $coordinator.trackpadConfig.suppressRotatedZoom)
             }
 
             Section(l10n.t("settings.trackpad.feelSection")) {

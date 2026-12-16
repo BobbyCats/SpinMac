@@ -137,6 +137,7 @@
 "settings.trackpad.remapScroll" = "双指滚动与惯性（保持自然滚动方向）";
 "settings.trackpad.remapPageSwipes" = "双指左右翻页（Safari / Finder 前进后退）";
 "settings.trackpad.remapDockSwipes" = "三/四指切换桌面与调度中心（Spaces / Mission Control）";
+"settings.trackpad.suppressRotatedZoom" = "旋转态抑制双指误捏合与双击智能放大";
 "settings.trackpad.feelSection" = "手感微调";
 "settings.trackpad.pointerSpeed" = "指针速度";
 "settings.trackpad.scrollSpeed" = "滚动速度";

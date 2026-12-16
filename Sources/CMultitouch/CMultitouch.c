@@ -103,8 +103,8 @@ static int sm_mt_contact_callback(MTDeviceRef device, MTTouch *data, int nFinger
     int count = 0;
     if (data != NULL && nFingers > 0) {
         for (int i = 0; i < nFingers && count < 16; i++) {
-            // States 3 (makeTouch) and 4 (touching) are active surface contacts
-            if (data[i].state >= 3 && data[i].state <= 5) {
+            // States 2..5 cover initial range/touchdown through active surface contact
+            if (data[i].state >= 2 && data[i].state <= 5) {
                 frame.fingers[count].identifier = data[i].identifier;
                 frame.fingers[count].state = data[i].state;
                 frame.fingers[count].normX = data[i].normalized.pos.x;
@@ -180,33 +180,4 @@ void sm_mt_stop(void) {
         g_activeDevices = NULL;
     }
     pthread_mutex_unlock(&g_lock);
-}
-
-int32_t sm_mt_list_devices(SMMultitouchDeviceInfo *outDevices, int32_t maxDevices) {
-    pthread_mutex_lock(&g_lock);
-    if (!sm_mt_load_locked()) {
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    CFArrayRef list = fn_CreateList();
-    if (list == NULL) {
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    CFIndex n = CFArrayGetCount(list);
-    int32_t written = 0;
-    for (CFIndex i = 0; i < n && written < maxDevices; i++) {
-        MTDeviceRef dev = (MTDeviceRef)CFArrayGetValueAtIndex(list, i);
-        uint64_t devID = 0;
-        if (fn_GetDeviceID != NULL) {
-            fn_GetDeviceID(dev, &devID);
-        }
-        bool builtIn = fn_IsBuiltIn != NULL ? fn_IsBuiltIn(dev) : false;
-        outDevices[written].deviceID = devID;
-        outDevices[written].isBuiltIn = builtIn;
-        written++;
-    }
-    CFRelease(list);
-    pthread_mutex_unlock(&g_lock);
-    return written;
 }

@@ -118,6 +118,7 @@ public struct TrackpadConfig: Codable, Equatable, Sendable {
     public var remapScroll: Bool = true
     public var remapPageSwipes: Bool = true
     public var remapDockSwipes: Bool = true
+    public var suppressRotatedZoom: Bool = true
     public var pointerSpeed: Double = 1.0
     public var scrollSpeed: Double = 1.0
     public var swapXYOverride: Bool = false
@@ -125,6 +126,31 @@ public struct TrackpadConfig: Codable, Equatable, Sendable {
     public var invertYOverride: Bool = false
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, angle, scope, remapPointer, remapScroll, remapPageSwipes, remapDockSwipes
+        case suppressRotatedZoom, pointerSpeed, scrollSpeed
+        case swapXYOverride, invertXOverride, invertYOverride
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        angle = try c.decodeIfPresent(SpinAngle.self, forKey: .angle) ?? .deg0
+        scope = try c.decodeIfPresent(TrackpadScope.self, forKey: .scope) ?? .builtInOnly
+        remapPointer = try c.decodeIfPresent(Bool.self, forKey: .remapPointer) ?? true
+        remapScroll = try c.decodeIfPresent(Bool.self, forKey: .remapScroll) ?? true
+        remapPageSwipes = try c.decodeIfPresent(Bool.self, forKey: .remapPageSwipes) ?? true
+        remapDockSwipes = try c.decodeIfPresent(Bool.self, forKey: .remapDockSwipes) ?? true
+        suppressRotatedZoom = try c.decodeIfPresent(Bool.self, forKey: .suppressRotatedZoom) ?? true
+        let rawPtrSpeed = try c.decodeIfPresent(Double.self, forKey: .pointerSpeed) ?? 1.0
+        pointerSpeed = rawPtrSpeed.isFinite ? min(max(rawPtrSpeed, 0.1), 5.0) : 1.0
+        let rawScrSpeed = try c.decodeIfPresent(Double.self, forKey: .scrollSpeed) ?? 1.0
+        scrollSpeed = rawScrSpeed.isFinite ? min(max(rawScrSpeed, 0.1), 5.0) : 1.0
+        swapXYOverride = try c.decodeIfPresent(Bool.self, forKey: .swapXYOverride) ?? false
+        invertXOverride = try c.decodeIfPresent(Bool.self, forKey: .invertXOverride) ?? false
+        invertYOverride = try c.decodeIfPresent(Bool.self, forKey: .invertYOverride) ?? false
+    }
 
     /// True iff TrackpadEngine must actively intercept and transform events.
     public var isActive: Bool {

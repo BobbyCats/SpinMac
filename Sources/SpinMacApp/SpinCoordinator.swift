@@ -284,7 +284,7 @@ public final class SpinCoordinator {
     }
 
     public func refreshTrackpadDevices() {
-        multitouchMonitor.refreshDevicesIfRunning()
+        trackpadEngine.refreshDevices()
     }
 
     public func refreshShortcutDisplay() {

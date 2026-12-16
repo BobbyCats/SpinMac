@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import SpinMacCore
 
@@ -221,5 +222,86 @@ struct SpinMacCoreTests {
             #expect(abs(mapped.dx) < 0.0001)
             #expect(abs(mapped.dy - (-1.0)) < 0.0001)
         }
+    }
+
+    @Test("PointerIntegrator cancels unrotated WindowServer VBL recoil and accumulates sub-pixel motion")
+    func pointerIntegratorRecoilAndSubpixel() {
+        let bounds = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        var integrator = PointerIntegrator()
+
+        // Frame 1 (touchdown from (500, 500)): WindowServer moved cursor unrotated +12 in X -> (512, 500).
+        // At 270°, physical (+12, 0) maps to visual UP (0, -12). Must land at (500, 488), zero X drift!
+        let f1 = integrator.step(
+            eventLocation: CGPoint(x: 512, y: 500),
+            rawScreenDX: 12, rawScreenDY: 0,
+            rotatedDX: 0, rotatedDY: -12,
+            displayBounds: bounds, now: 100.0
+        )
+        #expect(f1.warpPoint == CGPoint(x: 500, y: 488))
+        #expect(f1.integerDeltaX == 0)
+        #expect(f1.integerDeltaY == -12)
+        #expect(f1.shouldIssueWarp == true)
+
+        // Sub-pixel micro-aiming while decoupled: three +0.35pt Y steps accumulate cleanly without loss.
+        let s1 = integrator.step(
+            eventLocation: CGPoint(x: 500, y: 488),
+            rawScreenDX: 0, rawScreenDY: 0.35,
+            rotatedDX: 0, rotatedDY: 0.35,
+            displayBounds: bounds, now: 100.01
+        )
+        #expect(s1.warpPoint == CGPoint(x: 500, y: 488))
+        #expect(s1.shouldIssueWarp == false)
+
+        let s2 = integrator.step(
+            eventLocation: CGPoint(x: 500, y: 488),
+            rawScreenDX: 0, rawScreenDY: 0.35,
+            rotatedDX: 0, rotatedDY: 0.35,
+            displayBounds: bounds, now: 100.02
+        )
+        #expect(s2.warpPoint == CGPoint(x: 500, y: 489))
+        #expect(s2.integerDeltaY == 1)
+        #expect(s2.shouldIssueWarp == true)
+
+        // External mouse moves cursor to (1100, 720); next rotated trackpad stroke (+6, 0) -> (1106, 720)
+        // must re-anchor at (1100, 720) + (0, -6) = (1100, 714) without snapping back to (500, 489).
+        let handoff = integrator.step(
+            eventLocation: CGPoint(x: 1106, y: 720),
+            rawScreenDX: 6, rawScreenDY: 0,
+            rotatedDX: 0, rotatedDY: -6,
+            displayBounds: bounds, now: 101.0
+        )
+        #expect(handoff.warpPoint == CGPoint(x: 1100, y: 714))
+
+        // Screen-edge slide after lease expiry (x == 0, rawScreenDX = -15 clamped by WindowServer to 0):
+        // must NOT bounce +15px inward off the left edge when moving visually UP (0, -15) at 90° CW!
+        _ = integrator.step(
+            eventLocation: CGPoint(x: 0, y: 400),
+            rawScreenDX: 0, rawScreenDY: 0,
+            rotatedDX: -1200, rotatedDY: -314,
+            displayBounds: bounds, now: 102.0
+        )
+        let edgeSlide = integrator.step(
+            eventLocation: CGPoint(x: 0, y: 400),
+            rawScreenDX: -15, rawScreenDY: 0,
+            rotatedDX: 0, rotatedDY: -15,
+            displayBounds: bounds, now: 112.0
+        )
+        #expect(edgeSlide.warpPoint == CGPoint(x: 0, y: 385))
+    }
+
+    @Test("Legacy v0.2.6 TrackpadConfig JSON decodes losslessly with suppressRotatedZoom defaulting to true")
+    func legacyTrackpadConfigBackwardCompatibility() throws {
+        let legacyJSON = """
+        {"remapDockSwipes":true,"invertYOverride":false,"remapPointer":true,"angle":270,"remapScroll":true,"remapPageSwipes":true,"pointerSpeed":1.25,"swapXYOverride":false,"scope":"builtInOnly","invertXOverride":true,"enabled":true,"scrollSpeed":0.85}
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(TrackpadConfig.self, from: legacyJSON)
+        #expect(decoded.angle == .deg270)
+        #expect(decoded.pointerSpeed == 1.25)
+        #expect(decoded.scrollSpeed == 0.85)
+        #expect(decoded.invertXOverride == true)
+        #expect(decoded.suppressRotatedZoom == true)
+        #expect(HIDInputDeviceKind.builtInTrackpad.matches(scope: .builtInOnly) == true)
+        #expect(HIDInputDeviceKind.externalTrackpad.matches(scope: .builtInOnly) == false)
+        #expect(HIDInputDeviceKind.nonTrackpad.matches(scope: .allTrackpads) == false)
     }
 }

@@ -2,93 +2,107 @@ import CMultitouch
 import CoreGraphics
 import Foundation
 
-/// Reference-counted MultitouchSupport monitor.
-/// - Starts hardware touch callbacks ONLY while at least one consumer holds a token
-///   (e.g. active TrackpadEngine rotation or visible Calibration UI), guaranteeing 0% idle CPU.
-/// - Tracks built-in vs external touch grace timestamps separately so external trackpads
-///   never leak into `.builtInOnly` scope (and vice versa).
-/// - Gates live preview callbacks behind `livePreviewEnabled` so normal background use
-///   allocates zero UI updates.
+/// On-demand MultitouchSupport monitor used strictly while the Calibration preview canvas is open.
 public final class MultitouchMonitor: @unchecked Sendable {
+    private final class CallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        weak var owner: MultitouchMonitor?
+        init(_ owner: MultitouchMonitor) { self.owner = owner }
+        func currentOwner() -> MultitouchMonitor? {
+            lock.lock()
+            defer { lock.unlock() }
+            return owner
+        }
+        func detach() {
+            lock.lock()
+            owner = nil
+            lock.unlock()
+        }
+    }
+
     private let lock = NSLock()
-    private var activeFingersByDevice: [UInt64: (isBuiltIn: Bool, fingers: [SMMultitouchFinger], lastTime: CFTimeInterval)] = [:]
-    private var lastBuiltInTouchTime: CFTimeInterval = 0
-    private var lastExternalTouchTime: CFTimeInterval = 0
+    private let previewLock = NSLock()
     private var activeTokens: Set<UUID> = []
     private var isRunning = false
     private var livePreviewEnabled = false
+    private var callbackBoxPtr: UnsafeMutableRawPointer?
 
-    public var onLiveFrame: (@Sendable (_ isBuiltIn: Bool, _ fingers: [(id: Int32, rawYDown: CGPoint)]) -> Void)?
+    private var _onLiveFrame: (@Sendable (_ isBuiltIn: Bool, _ fingers: [(id: Int32, rawYDown: CGPoint)]) -> Void)?
+    public var onLiveFrame: (@Sendable (_ isBuiltIn: Bool, _ fingers: [(id: Int32, rawYDown: CGPoint)]) -> Void)? {
+        get {
+            previewLock.lock()
+            defer { previewLock.unlock() }
+            return _onLiveFrame
+        }
+        set {
+            previewLock.lock()
+            _onLiveFrame = newValue
+            previewLock.unlock()
+        }
+    }
 
     public init() {}
 
-    /// Acquires a monitoring lease. Hardware callbacks start when the first lease is acquired.
+    deinit {
+        stopAll()
+    }
+
     @discardableResult
     public func acquireMonitoring() -> UUID {
         let token = UUID()
         lock.lock()
+        defer { lock.unlock() }
         activeTokens.insert(token)
-        let shouldStart = !isRunning
-        if shouldStart {
-            isRunning = true
-        }
-        lock.unlock()
-
-        if shouldStart {
-            let ctx = Unmanaged.passUnretained(self).toOpaque()
-            let ok = sm_mt_start(Self.cCallback, ctx)
-            if !ok {
-                lock.lock()
-                isRunning = false
-                lock.unlock()
-            }
+        if !isRunning {
+            let ptr = ensureBoxLocked()
+            isRunning = sm_mt_start(Self.cCallback, ptr)
         }
         return token
     }
 
-    /// Releases a previously acquired lease. Hardware callbacks stop when the last lease is released.
     public func releaseMonitoring(_ token: UUID) {
         lock.lock()
+        defer { lock.unlock() }
         activeTokens.remove(token)
-        let shouldStop = activeTokens.isEmpty && isRunning
-        if shouldStop {
+        if activeTokens.isEmpty && isRunning {
             isRunning = false
-            activeFingersByDevice.removeAll()
-        }
-        lock.unlock()
-
-        if shouldStop {
             sm_mt_stop()
         }
     }
 
-    /// Re-enumerates trackpad devices (e.g. after connecting a Bluetooth Magic Trackpad).
     public func refreshDevicesIfRunning() {
         lock.lock()
-        let running = isRunning
-        lock.unlock()
-        guard running else { return }
-
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
-        _ = sm_mt_start(Self.cCallback, ctx)
+        defer { lock.unlock() }
+        guard isRunning else { return }
+        isRunning = sm_mt_start(Self.cCallback, ensureBoxLocked())
     }
 
-    /// Enables or disables live touch streaming for the calibration canvas.
     public func setLivePreviewEnabled(_ enabled: Bool) {
-        lock.lock()
+        previewLock.lock()
         livePreviewEnabled = enabled
-        lock.unlock()
+        previewLock.unlock()
     }
 
-    /// Force-stops monitoring and clears all leases (used during clean app shutdown).
     public func stopAll() {
+        previewLock.lock()
+        livePreviewEnabled = false
+        previewLock.unlock()
+
         lock.lock()
         activeTokens.removeAll()
+        let wasRunning = isRunning
         isRunning = false
-        livePreviewEnabled = false
-        activeFingersByDevice.removeAll()
+        let ptr = callbackBoxPtr
+        callbackBoxPtr = nil
         lock.unlock()
-        sm_mt_stop()
+
+        if wasRunning {
+            sm_mt_stop()
+        }
+        if let ptr {
+            let box = Unmanaged<CallbackBox>.fromOpaque(ptr).takeRetainedValue()
+            box.detach()
+        }
     }
 
     public var isMonitoringActive: Bool {
@@ -97,71 +111,35 @@ public final class MultitouchMonitor: @unchecked Sendable {
         return isRunning
     }
 
-    public func listDevices() -> [(deviceID: UInt64, isBuiltIn: Bool)] {
-        var buffer = Array(repeating: SMMultitouchDeviceInfo(deviceID: 0, isBuiltIn: false), count: 8)
-        let count = sm_mt_list_devices(&buffer, 8)
-        return buffer.prefix(Int(count)).map { ($0.deviceID, $0.isBuiltIn) }
-    }
-
-    /// Returns true if a trackpad matching `scope` currently has fingers on it (or had within grace window).
-    public func isTargetTrackpadActive(scope: TrackpadScope, graceWindowSeconds: CFTimeInterval = 0.12) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        defer { lock.unlock() }
-
-        for entry in activeFingersByDevice.values {
-            if scope.matches(isBuiltIn: entry.isBuiltIn) && !entry.fingers.isEmpty {
-                return true
-            }
-        }
-
-        switch scope {
-        case .builtInOnly:
-            return (now - lastBuiltInTouchTime) <= graceWindowSeconds
-        case .externalOnly:
-            return (now - lastExternalTouchTime) <= graceWindowSeconds
-        case .allTrackpads:
-            return (now - max(lastBuiltInTouchTime, lastExternalTouchTime)) <= graceWindowSeconds
-        }
+    private func ensureBoxLocked() -> UnsafeMutableRawPointer {
+        if let existing = callbackBoxPtr { return existing }
+        let ptr = Unmanaged.passRetained(CallbackBox(self)).toOpaque()
+        callbackBoxPtr = ptr
+        return ptr
     }
 
     private func handleFrame(_ frame: SMMultitouchFrame) {
-        let now = CFAbsoluteTimeGetCurrent()
-        var fingers: [SMMultitouchFinger] = []
-        fingers.reserveCapacity(Int(frame.fingerCount))
+        previewLock.lock()
+        let callback = livePreviewEnabled ? _onLiveFrame : nil
+        previewLock.unlock()
+        guard let callback else { return }
 
+        var pts: [(id: Int32, rawYDown: CGPoint)] = []
         withUnsafeBytes(of: frame.fingers) { raw in
             let typed = raw.bindMemory(to: SMMultitouchFinger.self)
-            for i in 0..<Int(frame.fingerCount) {
-                fingers.append(typed[i])
+            let safeCount = min(max(Int(frame.fingerCount), 0), typed.count)
+            pts.reserveCapacity(safeCount)
+            for i in 0..<safeCount {
+                let f = typed[i]
+                pts.append((id: f.identifier, rawYDown: CGPoint(x: Double(f.normX), y: 1.0 - Double(f.normY))))
             }
         }
-
-        let liveCallback: (@Sendable (_ isBuiltIn: Bool, _ fingers: [(id: Int32, rawYDown: CGPoint)]) -> Void)?
-        lock.lock()
-        activeFingersByDevice[frame.deviceID] = (frame.isBuiltIn, fingers, now)
-        if !fingers.isEmpty {
-            if frame.isBuiltIn {
-                lastBuiltInTouchTime = now
-            } else {
-                lastExternalTouchTime = now
-            }
-        }
-        liveCallback = livePreviewEnabled ? onLiveFrame : nil
-        lock.unlock()
-
-        if let liveCallback {
-            let pts = fingers.map { f in
-                // MultitouchSupport normY is bottom-to-top; convert to Y-down for SwiftUI Canvas
-                (id: f.identifier, rawYDown: CGPoint(x: Double(f.normX), y: 1.0 - Double(f.normY)))
-            }
-            liveCallback(frame.isBuiltIn, pts)
-        }
+        callback(frame.isBuiltIn, pts)
     }
 
     private static let cCallback: SMMultitouchFrameCallback = { framePtr, context in
         guard let framePtr, let context else { return }
-        let monitor = Unmanaged<MultitouchMonitor>.fromOpaque(context).takeUnretainedValue()
-        monitor.handleFrame(framePtr.pointee)
+        let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
+        box.currentOwner()?.handleFrame(framePtr.pointee)
     }
 }

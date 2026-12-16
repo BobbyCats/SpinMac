@@ -81,9 +81,9 @@
     <rect width="388" height="108" rx="12" fill="none" stroke="#1C1E21" stroke-width="1.8"/>
 
     <text x="16" y="19" fill="#FFFDF8" font-family="'SF Mono', ui-monospace, monospace" font-size="10" font-weight="700" letter-spacing="0.6">02B · USER-INTERACTIVE RUNLOOP THREAD</text>
-    <text x="16" y="55" fill="#1C1E21" font-family="-apple-system, sans-serif" font-size="15.5" font-weight="700">TrackpadEngine + MultitouchMonitor</text>
-    <text x="16" y="77" fill="#3D434D" font-family="-apple-system, sans-serif" font-size="12">Dual CGEventTap (HID + Session) · SkyLight / IOKit</text>
-    <text x="16" y="96" fill="#B8431B" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">Ref-counted touch leases · External mice untouched</text>
+    <text x="16" y="55" fill="#1C1E21" font-family="-apple-system, sans-serif" font-size="15.5" font-weight="700">TrackpadEngine + HIDEventRewriter</text>
+    <text x="16" y="77" fill="#3D434D" font-family="-apple-system, sans-serif" font-size="12">Dual CGEventTap · In-band SenderID · Sub-pixel Warp</text>
+    <text x="16" y="96" fill="#B8431B" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">Rotated zoom guard · External mice untouched</text>
   </g>
 
   <!-- Connectors Col 2 -> Col 3 -->
@@ -111,6 +111,6 @@
 
     <text x="16" y="56" fill="#1C1E21" font-family="-apple-system, sans-serif" font-size="15.5" font-weight="700">Pointer · Scroll · Swipes · Spaces</text>
     <text x="16" y="77" fill="#52565E" font-family="-apple-system, sans-serif" font-size="12">3-finger drag, inertia, Safari/Finder, Exposé</text>
-    <text x="16" y="96" fill="#282B30" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">atexit + willTerminate cursor safety net</text>
+    <text x="16" y="96" fill="#282B30" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">atexit + willTerminate decoupling recovery</text>
   </g>
 </svg>

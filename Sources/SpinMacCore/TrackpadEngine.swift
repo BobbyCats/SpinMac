@@ -2,16 +2,24 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Clean-room dual-tap macOS trackpad rotation engine running on a dedicated
-/// high-priority CFRunLoop thread (completely isolated from SwiftUI UI pauses).
-///
-/// Invariants:
-/// 1. Zero idle overhead: when `config.isActive == false`, both CGEventTaps are disabled
-///    and the MultitouchMonitor lease is released (0% idle CPU).
-/// 2. Unconditional cursor safety: `CGAssociateMouseAndMouseCursorPosition(1)` is always
-///    restored on finger-up, tap timeout, deactivation, or process exit.
-/// 3. External mice always pass through untouched.
+/// Clean-room dual-tap macOS trackpad rotation engine on a dedicated `.userInteractive` CFRunLoop thread.
 public final class TrackpadEngine: @unchecked Sendable {
+    private final class TapCallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        weak var owner: TrackpadEngine?
+        init(_ owner: TrackpadEngine) { self.owner = owner }
+        func currentOwner() -> TrackpadEngine? {
+            lock.lock()
+            defer { lock.unlock() }
+            return owner
+        }
+        func detach() {
+            lock.lock()
+            owner = nil
+            lock.unlock()
+        }
+    }
+
     private let lock = NSLock()
     private var config = TrackpadConfig()
 
@@ -21,26 +29,45 @@ public final class TrackpadEngine: @unchecked Sendable {
     private var hidRunLoopSource: CFRunLoopSource?
     private var sessionTap: CFMachPort?
     private var sessionRunLoopSource: CFRunLoopSource?
-    private var monitorToken: UUID?
+    private var tapBoxPtr: UnsafeMutableRawPointer?
+    private var isStartingTapThread = false
+    private var appSwitchObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
 
-    private var cursorDetached = false
-    private var virtualCursor: CGPoint = .zero
-    private var displayBoundsCache: [CGRect] = []
-    private var lastBoundsRefresh: CFTimeInterval = 0
-    private var lastScrollEventWasTrackpad = false
+    private var integrator = PointerIntegrator()
+    private var displayBoundsCache: [CGRect] = DisplayEngine.activeDisplayBoundsList()
+    private var lastKnownRealDevice: HIDInputDeviceKind = .noSender
+    private var lastScrollMatchedScope = false
 
     public let multitouchMonitor: MultitouchMonitor
-
     public private(set) var isTapInstalled = false
 
     public init(multitouchMonitor: MultitouchMonitor = MultitouchMonitor()) {
         self.multitouchMonitor = multitouchMonitor
         atexit {
-            CGAssociateMouseAndMouseCursorPosition(1)
+            if let loc = CGEvent(source: nil)?.location {
+                HIDEventRewriter.shared.releaseDecoupledWarp(at: loc)
+            }
+        }
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.rearmDecouplingAfterSystemReset()
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refreshDisplayBounds()
         }
     }
 
     deinit {
+        if let appSwitchObserver { NSWorkspace.shared.notificationCenter.removeObserver(appSwitchObserver) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         stop()
     }
 
@@ -49,7 +76,6 @@ public final class TrackpadEngine: @unchecked Sendable {
         let wasActive = config.isActive
         config = newConfig
         let shouldBeActive = newConfig.isActive
-        let existingToken = monitorToken
         let installed = isTapInstalled
         let hTap = hidTap
         let sTap = sessionTap
@@ -57,11 +83,8 @@ public final class TrackpadEngine: @unchecked Sendable {
 
         if shouldBeActive {
             refreshDisplayBounds()
-            if existingToken == nil {
-                let token = multitouchMonitor.acquireMonitoring()
-                lock.lock()
-                monitorToken = token
-                lock.unlock()
+            DispatchQueue.global(qos: .userInitiated).async {
+                HIDEventRewriter.shared.refreshDeviceRegistry()
             }
             if !installed {
                 _ = startEventTapThread()
@@ -70,92 +93,98 @@ public final class TrackpadEngine: @unchecked Sendable {
                 if let sTap { CGEvent.tapEnable(tap: sTap, enable: true) }
             }
         } else {
-            // Invariant #1: suspend taps, release touch lease, and re-associate cursor immediately
             if let hTap { CGEvent.tapEnable(tap: hTap, enable: false) }
             if let sTap { CGEvent.tapEnable(tap: sTap, enable: false) }
-            if let existingToken {
-                lock.lock()
-                monitorToken = nil
-                lock.unlock()
-                multitouchMonitor.releaseMonitoring(existingToken)
-            }
-            if wasActive || cursorDetached {
-                reassociateCursorLocked()
+            if wasActive {
+                releaseHardwareDecoupling(at: nil)
             }
         }
+    }
+
+    public func refreshDevices() {
+        HIDEventRewriter.shared.refreshDeviceRegistry()
+        multitouchMonitor.refreshDevicesIfRunning()
     }
 
     public func refreshDisplayBounds() {
         let bounds = DisplayEngine.activeDisplayBoundsList()
         lock.lock()
         displayBoundsCache = bounds
-        lastBoundsRefresh = CFAbsoluteTimeGetCurrent()
         lock.unlock()
     }
 
     public func stop() {
-        reassociateCursorLocked()
-
         lock.lock()
-        let token = monitorToken
-        monitorToken = nil
         let hTap = hidTap
         let hSrc = hidRunLoopSource
         let sTap = sessionTap
         let sSrc = sessionRunLoopSource
         let rl = workerRunLoop
+        let boxPtr = tapBoxPtr
         hidTap = nil
         hidRunLoopSource = nil
         sessionTap = nil
         sessionRunLoopSource = nil
         workerRunLoop = nil
         workerThread = nil
+        tapBoxPtr = nil
         isTapInstalled = false
+        isStartingTapThread = false
         lock.unlock()
 
-        if let hTap { CGEvent.tapEnable(tap: hTap, enable: false) }
-        if let sTap { CGEvent.tapEnable(tap: sTap, enable: false) }
+        if let boxPtr {
+            Unmanaged<TapCallbackBox>.fromOpaque(boxPtr).takeUnretainedValue().detach()
+        }
+        if let hTap {
+            CGEvent.tapEnable(tap: hTap, enable: false)
+            CFMachPortInvalidate(hTap)
+        }
+        if let sTap {
+            CGEvent.tapEnable(tap: sTap, enable: false)
+            CFMachPortInvalidate(sTap)
+        }
+        releaseHardwareDecoupling(at: nil)
+
         if let rl {
             CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
                 if let hSrc { CFRunLoopRemoveSource(rl, hSrc, .commonModes) }
                 if let sSrc { CFRunLoopRemoveSource(rl, sSrc, .commonModes) }
+                if let boxPtr { Unmanaged<TapCallbackBox>.fromOpaque(boxPtr).release() }
                 CFRunLoopStop(rl)
             }
             CFRunLoopWakeUp(rl)
+        } else if let boxPtr {
+            Unmanaged<TapCallbackBox>.fromOpaque(boxPtr).release()
         }
-        if let token {
-            multitouchMonitor.releaseMonitoring(token)
-        }
-        CGAssociateMouseAndMouseCursorPosition(1)
     }
-
-    // MARK: - Dedicated Event Tap Thread
 
     @discardableResult
     private func startEventTapThread() -> Bool {
         lock.lock()
-        if isTapInstalled {
+        if isTapInstalled || isStartingTapThread {
+            let already = isTapInstalled
             lock.unlock()
-            return true
+            return already
         }
+        isStartingTapThread = true
+        let boxPtr = Unmanaged.passRetained(TapCallbackBox(self)).toOpaque()
+        let boxAddr = Int(bitPattern: boxPtr)
+        tapBoxPtr = boxPtr
         lock.unlock()
 
         let ready = DispatchSemaphore(value: 0)
-        final class StartResult: @unchecked Sendable { var succeeded = false }
-        let result = StartResult()
-
         let thread = Thread { [weak self] in
-            guard let self else {
+            guard let ptr = UnsafeMutableRawPointer(bitPattern: boxAddr) else {
                 ready.signal()
                 return
             }
             let currentRL = CFRunLoopGetCurrent()!
-            let ok = self.installTaps(on: currentRL)
-            result.succeeded = ok
-            ready.signal()
-            if ok {
-                CFRunLoopRun()
+            let ok = self?.installTaps(on: currentRL, boxPtr: ptr) ?? false
+            if !ok {
+                self?.clearFailedTapStart(boxPtr: ptr)
             }
+            ready.signal()
+            if ok { CFRunLoopRun() }
         }
         thread.name = "SpinMac.EventTapThread"
         thread.qualityOfService = .userInteractive
@@ -166,29 +195,37 @@ public final class TrackpadEngine: @unchecked Sendable {
 
         thread.start()
         _ = ready.wait(timeout: .now() + .seconds(2))
-        return result.succeeded
+
+        lock.lock()
+        isStartingTapThread = false
+        let installed = isTapInstalled
+        lock.unlock()
+        return installed
     }
 
-    private func installTaps(on runLoop: CFRunLoop) -> Bool {
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+    private func clearFailedTapStart(boxPtr: UnsafeMutableRawPointer) {
+        var shouldRelease = false
+        lock.lock()
+        if tapBoxPtr == boxPtr {
+            tapBoxPtr = nil
+            workerThread = nil
+            shouldRelease = true
+        }
+        lock.unlock()
+        if shouldRelease {
+            let box = Unmanaged<TapCallbackBox>.fromOpaque(boxPtr).takeRetainedValue()
+            box.detach()
+        }
+    }
 
-        // 1. HID-level tap: pointer moves, drags (incl. 3-finger drag), all clicks, and 3/4-finger Dock swipes
+    private func installTaps(on runLoop: CFRunLoop, boxPtr: UnsafeMutableRawPointer) -> Bool {
         let hidTypes: [CGEventType] = [
-            .mouseMoved,
-            .leftMouseDragged,
-            .rightMouseDragged,
-            .otherMouseDragged,
-            .leftMouseDown,
-            .leftMouseUp,
-            .rightMouseDown,
-            .rightMouseUp,
-            .otherMouseDown,
-            .otherMouseUp,
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+            .flagsChanged,
             HIDEventRewriter.rawGestureEventType,
         ]
-        let hidMask = hidTypes.reduce(CGEventMask(0)) { mask, eventType in
-            mask | (CGEventMask(1) << eventType.rawValue)
-        }
+        let hidMask = hidTypes.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
 
         guard let createdHIDTap = CGEvent.tapCreate(
             tap: .cghidEventTap,
@@ -196,23 +233,21 @@ public final class TrackpadEngine: @unchecked Sendable {
             options: .defaultTap,
             eventsOfInterest: hidMask,
             callback: Self.hidCallback,
-            userInfo: selfPtr
+            userInfo: boxPtr
         ) else {
             return false
         }
 
-        // 2. Session-level tap: continuous trackpad scroll + momentum + fluid page swipes
         let sessionMask: CGEventMask =
             (1 << CGEventType.scrollWheel.rawValue)
             | (1 << HIDEventRewriter.rawGestureEventType.rawValue)
-
         let createdSessionTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: sessionMask,
             callback: Self.sessionCallback,
-            userInfo: selfPtr
+            userInfo: boxPtr
         )
 
         let hidSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, createdHIDTap, 0)
@@ -225,6 +260,12 @@ public final class TrackpadEngine: @unchecked Sendable {
         }
 
         lock.lock()
+        guard tapBoxPtr == boxPtr else {
+            lock.unlock()
+            CFMachPortInvalidate(createdHIDTap)
+            if let createdSessionTap { CFMachPortInvalidate(createdSessionTap) }
+            return false
+        }
         let activeNow = config.isActive
         workerRunLoop = runLoop
         hidTap = createdHIDTap
@@ -235,34 +276,72 @@ public final class TrackpadEngine: @unchecked Sendable {
         lock.unlock()
 
         CGEvent.tapEnable(tap: createdHIDTap, enable: activeNow)
-        if let createdSessionTap {
-            CGEvent.tapEnable(tap: createdSessionTap, enable: activeNow)
-        }
+        if let createdSessionTap { CGEvent.tapEnable(tap: createdSessionTap, enable: activeNow) }
         return true
     }
 
-    private func reassociateCursorLocked() {
+    private func releaseHardwareDecoupling(at explicitLocation: CGPoint?) {
         lock.lock()
-        let wasDetached = cursorDetached
-        cursorDetached = false
+        let wasDecoupled = integrator.isDecoupled
+        let fallbackLoc = integrator.lastWarpedPoint
+        integrator.reset()
         lock.unlock()
-        if wasDetached {
-            CGAssociateMouseAndMouseCursorPosition(1)
+
+        guard wasDecoupled else { return }
+        let loc = explicitLocation ?? CGEvent(source: nil)?.location ?? fallbackLoc
+        HIDEventRewriter.shared.releaseDecoupledWarp(at: loc)
+    }
+
+    private func rearmDecouplingAfterSystemReset() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldCheck = config.isActive && config.remapPointer && integrator.isDecoupled && (now - integrator.lastWarpTime) < 3.0
+        let pin = integrator.lastWarpedPoint
+        lock.unlock()
+
+        guard shouldCheck,
+              let current = CGEvent(source: nil)?.location,
+              hypot(current.x - pin.x, current.y - pin.y) <= 1.5 else { return }
+        HIDEventRewriter.shared.performDecoupledWarp(to: pin, leaseSeconds: PointerIntegrator.suppressionLeaseSeconds)
+    }
+
+    private func recordRealDeviceIfKnown(_ kind: HIDInputDeviceKind) {
+        guard kind == .builtInTrackpad || kind == .externalTrackpad || kind == .nonTrackpad else { return }
+        lock.lock()
+        lastKnownRealDevice = kind
+        lock.unlock()
+    }
+
+    private func matchesTargetTrackpad(deviceKind: HIDInputDeviceKind, scope: TrackpadScope, allowSessionContinuation: Bool) -> Bool {
+        switch deviceKind {
+        case .builtInTrackpad, .externalTrackpad:
+            return deviceKind.matches(scope: scope)
+        case .nonTrackpad, .unknownSender:
+            // Unknown hot-plugged SenderID is NEVER rotated (prevents rotating newly plugged external mice).
+            return false
+        case .noSender:
+            guard allowSessionContinuation else { return false }
+            lock.lock()
+            let last = lastKnownRealDevice
+            lock.unlock()
+            return last.matches(scope: scope)
         }
     }
 
-    // MARK: - Event Tap Callbacks
-
     private static let hidCallback: CGEventTapCallBack = { _, type, event, userInfo in
-        guard let userInfo else { return Unmanaged.passUnretained(event) }
-        let engine = Unmanaged<TrackpadEngine>.fromOpaque(userInfo).takeUnretainedValue()
-        return engine.handleHIDEvent(type: type, event: event)
+        guard let userInfo,
+              let owner = Unmanaged<TapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue().currentOwner() else {
+            return Unmanaged.passUnretained(event)
+        }
+        return owner.handleHIDEvent(type: type, event: event)
     }
 
     private static let sessionCallback: CGEventTapCallBack = { _, type, event, userInfo in
-        guard let userInfo else { return Unmanaged.passUnretained(event) }
-        let engine = Unmanaged<TrackpadEngine>.fromOpaque(userInfo).takeUnretainedValue()
-        return engine.handleSessionEvent(type: type, event: event)
+        guard let userInfo,
+              let owner = Unmanaged<TapCallbackBox>.fromOpaque(userInfo).takeUnretainedValue().currentOwner() else {
+            return Unmanaged.passUnretained(event)
+        }
+        return owner.handleSessionEvent(type: type, event: event)
     }
 
     private func handleHIDEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -271,96 +350,109 @@ public final class TrackpadEngine: @unchecked Sendable {
             let tap = hidTap
             let active = config.isActive
             lock.unlock()
+            releaseHardwareDecoupling(at: nil)
             if active, let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            reassociateCursorLocked()
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .flagsChanged {
+            rearmDecouplingAfterSystemReset()
             return Unmanaged.passUnretained(event)
         }
 
         lock.lock()
         let cfg = config
+        let bounds = displayBoundsCache
         lock.unlock()
 
         guard cfg.isActive else {
-            reassociateCursorLocked()
+            releaseHardwareDecoupling(at: event.location)
             return Unmanaged.passUnretained(event)
         }
 
-        guard multitouchMonitor.isTargetTrackpadActive(scope: cfg.scope) else {
-            reassociateCursorLocked()
+        let now = CFAbsoluteTimeGetCurrent()
+        let deviceKind = HIDEventRewriter.shared.classifyDevice(for: event)
+        recordRealDeviceIfKnown(deviceKind)
+
+        let allowNoSenderGesture = (type == HIDEventRewriter.rawGestureEventType)
+        guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: allowNoSenderGesture) else {
+            if deviceKind == .nonTrackpad || deviceKind == .unknownSender {
+                releaseHardwareDecoupling(at: event.location)
+            }
             return Unmanaged.passUnretained(event)
         }
 
         let transform = AxisTransform(config: cfg)
 
-        // Dock swipes (3/4-finger Spaces, Mission Control, App Exposé)
         if type == HIDEventRewriter.rawGestureEventType {
-            if cfg.remapDockSwipes {
-                let hidType = event.getIntegerValueField(HIDEventRewriter.cgFieldGestureHIDType)
-                if hidType == HIDEventRewriter.gestureSubtypeDockSwipe {
-                    HIDEventRewriter.shared.rewriteGestureEvent(
-                        event,
-                        transform: transform,
-                        remapDockSwipes: true,
-                        remapPageSwipes: false
-                    )
-                }
+            if cfg.suppressRotatedZoom && cfg.angle != .deg0 && HIDEventRewriter.shared.isZoomGestureEvent(event) {
+                return nil
+            }
+            if cfg.remapDockSwipes,
+               event.getIntegerValueField(HIDEventRewriter.cgFieldGestureHIDType) == HIDEventRewriter.gestureSubtypeDockSwipe {
+                HIDEventRewriter.shared.rewriteGestureEvent(event, transform: transform, remapDockSwipes: true, remapPageSwipes: false)
             }
             return Unmanaged.passUnretained(event)
         }
 
-        // All mouse clicks (left / right / other) stay pinned to the virtual cursor
         switch type {
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
             lock.lock()
-            if cursorDetached {
-                event.location = virtualCursor
-            } else {
-                virtualCursor = event.location
-            }
+            let pinned = integrator.currentPinnedLocation(fallback: event.location, now: now)
             lock.unlock()
+            event.location = pinned
             return Unmanaged.passUnretained(event)
-        default:
-            break
-        }
 
-        // Pointer movement & dragging (including 3-finger drag)
-        guard cfg.remapPointer else {
-            reassociateCursorLocked()
-            return Unmanaged.passUnretained(event)
-        }
-
-        switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            let rawDX = event.getDoubleValueField(.mouseEventDeltaX)
-            let rawDY = event.getDoubleValueField(.mouseEventDeltaY)
-            if rawDX == 0 && rawDY == 0 {
+            guard cfg.remapPointer else {
+                releaseHardwareDecoupling(at: event.location)
                 return Unmanaged.passUnretained(event)
             }
 
-            let rotated = transform.transformScreenDelta(dx: rawDX, dy: rawDY)
+            let raw = PointerIntegrator.extractRawScreenDelta(
+                intDX: event.getIntegerValueField(.mouseEventDeltaX),
+                intDY: event.getIntegerValueField(.mouseEventDeltaY),
+                subpixelDX: event.getDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaX),
+                subpixelDY: event.getDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaY)
+            )
+            if raw.dx == 0 && raw.dy == 0 {
+                return Unmanaged.passUnretained(event)
+            }
+
+            let rotated = transform.transformScreenDelta(dx: raw.dx, dy: raw.dy)
             let dx = rotated.dx * cfg.pointerSpeed
             let dy = rotated.dy * cfg.pointerSpeed
 
-            let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
-            if !cursorDetached {
-                virtualCursor = event.location
-                cursorDetached = true
-                CGAssociateMouseAndMouseCursorPosition(0)
+            guard config.isActive && config.remapPointer else {
+                lock.unlock()
+                releaseHardwareDecoupling(at: event.location)
+                return Unmanaged.passUnretained(event)
             }
-            if now - lastBoundsRefresh > 1.5 || displayBoundsCache.isEmpty {
-                displayBoundsCache = DisplayEngine.activeDisplayBoundsList()
-                lastBoundsRefresh = now
-            }
-            let proposed = CGPoint(x: virtualCursor.x + dx, y: virtualCursor.y + dy)
-            let clamped = CursorClamper.clamp(proposed, to: displayBoundsCache)
-            virtualCursor = clamped
+            let outcome = integrator.step(
+                eventLocation: event.location,
+                rawScreenDX: raw.dx,
+                rawScreenDY: raw.dy,
+                rotatedDX: dx,
+                rotatedDY: dy,
+                displayBounds: bounds,
+                now: now
+            )
             lock.unlock()
 
-            CGWarpMouseCursorPosition(clamped)
-            event.location = clamped
-            event.setDoubleValueField(.mouseEventDeltaX, value: dx)
-            event.setDoubleValueField(.mouseEventDeltaY, value: dy)
+            if outcome.shouldIssueWarp {
+                HIDEventRewriter.shared.performDecoupledWarp(
+                    to: outcome.warpPoint,
+                    leaseSeconds: PointerIntegrator.suppressionLeaseSeconds
+                )
+            }
+
+            event.location = outcome.warpPoint
+            event.setIntegerValueField(.mouseEventDeltaX, value: outcome.integerDeltaX)
+            event.setIntegerValueField(.mouseEventDeltaY, value: outcome.integerDeltaY)
+            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaX, value: dx)
+            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaY, value: dy)
+            HIDEventRewriter.shared.rewritePointerHIDEvent(on: event, transform: transform, speed: cfg.pointerSpeed)
             return Unmanaged.passUnretained(event)
 
         default:
@@ -381,52 +473,48 @@ public final class TrackpadEngine: @unchecked Sendable {
         lock.lock()
         let cfg = config
         lock.unlock()
+        guard cfg.isActive else { return Unmanaged.passUnretained(event) }
 
-        guard cfg.isActive else {
-            return Unmanaged.passUnretained(event)
-        }
-
+        let deviceKind = HIDEventRewriter.shared.classifyDevice(for: event)
+        recordRealDeviceIfKnown(deviceKind)
         let transform = AxisTransform(config: cfg)
 
         if type == .scrollWheel {
-            // Only continuous trackpad scrolls (never discrete mouse wheel ticks)
-            let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
-            guard isContinuous else { return Unmanaged.passUnretained(event) }
-
-            let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
-            let isTrackpadNow = multitouchMonitor.isTargetTrackpadActive(scope: cfg.scope, graceWindowSeconds: 0.25)
-
-            lock.lock()
-            if momentumPhase == 0 {
-                lastScrollEventWasTrackpad = isTrackpadNow
-            }
-            let shouldRemap = isTrackpadNow || (momentumPhase != 0 && lastScrollEventWasTrackpad)
-            lock.unlock()
-
-            guard shouldRemap && cfg.remapScroll else {
+            guard event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 else {
                 return Unmanaged.passUnretained(event)
             }
+            let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+            let directMatch = matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: true)
 
+            lock.lock()
+            if momentumPhase == 0 { lastScrollMatchedScope = directMatch }
+            let shouldRemap = directMatch || (momentumPhase != 0 && lastScrollMatchedScope && deviceKind != .nonTrackpad)
+            lock.unlock()
+
+            guard shouldRemap && cfg.remapScroll else { return Unmanaged.passUnretained(event) }
             let speed = cfg.scrollSpeed
 
-            let dX = event.getDoubleValueField(.scrollWheelEventDeltaAxis2)
-            let dY = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
-            let rD = transform.transformScreenDelta(dx: dX, dy: dY)
+            let rD = transform.transformScreenDelta(
+                dx: event.getDoubleValueField(.scrollWheelEventDeltaAxis2),
+                dy: event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+            )
+            let rPt = transform.transformScreenDelta(
+                dx: event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2),
+                dy: event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+            )
+            let rFp = transform.transformScreenDelta(
+                dx: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+                dy: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            )
 
-            let ptX = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
-            let ptY = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
-            let rPt = transform.transformScreenDelta(dx: ptX, dy: ptY)
-
-            let fpX = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
-            let fpY = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-            let rFp = transform.transformScreenDelta(dx: fpX, dy: fpY)
-
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: Int64((rD.dx * speed).rounded()))
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: Int64((rD.dy * speed).rounded()))
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64((rPt.dx * speed).rounded()))
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64((rPt.dy * speed).rounded()))
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rFp.dx * speed)
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rFp.dy * speed)
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: PointerIntegrator.safeInt64(rD.dx * speed))
+            event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: PointerIntegrator.safeInt64(rD.dy * speed))
+            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: PointerIntegrator.safeInt64(rPt.dx * speed))
+            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: PointerIntegrator.safeInt64(rPt.dy * speed))
+            if rFp.dx.isFinite && rFp.dy.isFinite {
+                event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rFp.dx * speed)
+                event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rFp.dy * speed)
+            }
 
             if cfg.remapPageSwipes {
                 HIDEventRewriter.shared.rewriteScrollHIDEvent(on: event, transform: transform, speed: speed)
@@ -435,17 +523,15 @@ public final class TrackpadEngine: @unchecked Sendable {
         }
 
         if type == HIDEventRewriter.rawGestureEventType {
-            let isTrackpad = multitouchMonitor.isTargetTrackpadActive(scope: cfg.scope, graceWindowSeconds: 0.25)
-            guard isTrackpad else { return Unmanaged.passUnretained(event) }
-
+            guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: true) else {
+                return Unmanaged.passUnretained(event)
+            }
+            if cfg.suppressRotatedZoom && cfg.angle != .deg0 && HIDEventRewriter.shared.isZoomGestureEvent(event) {
+                return nil
+            }
             let hidType = event.getIntegerValueField(HIDEventRewriter.cgFieldGestureHIDType)
             if hidType != HIDEventRewriter.gestureSubtypeDockSwipe && cfg.remapPageSwipes {
-                HIDEventRewriter.shared.rewriteGestureEvent(
-                    event,
-                    transform: transform,
-                    remapDockSwipes: false,
-                    remapPageSwipes: true
-                )
+                HIDEventRewriter.shared.rewriteGestureEvent(event, transform: transform, remapDockSwipes: false, remapPageSwipes: true)
             }
             return Unmanaged.passUnretained(event)
         }

@@ -105,21 +105,22 @@ NOTARY_PROFILE="your-notary-profile" \
 
 | 输入 / 手势 | 旋转后的实际体验 |
 | :--- | :--- |
-| **指针移动、点击与三指拖移** | HID 层增量旋转、多屏边界钳制虚拟光标、左/右/中键点击位置精准同步 |
+| **指针移动、点击与三指拖移** | 亚像素 HID 浮点积分、后台零反冲光标解耦、多屏边界钳制与左/右/中键精准同步 |
 | **双指滚动与惯性** | 连续滚动与惯性向量同步旋转，完整保留你的系统「自然滚动」习惯 |
 | **双指左右翻页** | Safari、Chrome、Finder 里的前进后退手势自动对齐眼前左右方向 |
 | **三/四指切换桌面与调度中心** | 同时重写 `CGEvent` 与底层 `IOHIDEvent` 的 Dock-swipe 向量，Spaces、Mission Control、App Exposé 照常丝滑 |
-| **外接鼠标与物理滚轮** | 基于 `MultitouchSupport` 实时硬件接触态门控，外接有线或蓝牙鼠标永远原样透传 |
+| **旋转态防误捏合与智能缩放** | 旋转态默认抑制侧握虎口搭边误触的双指捏合与双击智能放大（可在设置开关，切回 `0°` 自动原样放行） |
+| **外接鼠标与物理滚轮** | 基于带内 `IOHIDEvent` `SenderID` 0ms 同步识别硬件源，外接有线或蓝牙鼠标即时归还原生光标并原样透传 |
 
 ### 4. 原生菜单栏交互与 120fps 实时校准
 - **左键控制中心 + 右键快捷菜单**：左键点托盘图标弹出原生控制面板，带实时双体硬件姿态预览（屏幕和触控板箭头各自独立指向）与底栏 `中 / EN` 一键双语切换；右键点托盘图标直接展开原生 `NSMenu`，不用开面板就能切角度、换触控板模式、切语言、进设置或退出。
 - **120fps 实时轨迹校准 & 「向上划一笔自动校准」**：打开 **偏好设置 → 方向校准**，SwiftUI `Canvas` 左右同屏显示物理触控坐标与映射输出。分不清当前躺姿该选 `90°` 还是 `270°` 时，点 **「向上划一笔自动校准」**，顺着眼前的“正上方”划一下就会自动识别并切过去。
 - **安静不拖后腿的底层安全细节**：
-  - **静止 0.0% CPU**：切回 `0°` 或关闭触控板旋转时，自动停用双 `CGEventTap` 并通过引用计数彻底停止硬件触控回调。
+  - **静止 0.0% CPU**：`0°` 或关闭模式下自动停用双 `CGEventTap`；日常旋转态直接通过带内 `IOHIDEvent` `SenderID` 同步分流，`MultitouchSupport` 触控回调仅在打开「方向校准」画板时按需启动。
   - **独立高优先级事件线程**：事件拦截跑在专属 `.userInteractive` 线程，绝不因为界面动画影响光标跟手度。
   - **10 秒防翻车悬浮条**：切入竖屏或倒置时，目标屏幕正中央弹出确认条，按 `Return` 保留、按 `Esc` 立刻还原，10 秒未确认自动复原。
   - **零负担原生版本检测**：最多每 24 小时静默检查一次更新（不驻留额外守护进程，保持 0.0% 空闲 CPU），自动竞速切换 GitHub 与国内高速镜像，下载完成后强制通过 `CryptoKit` 校验 SHA-256 再打开 `.dmg`。
-  - **光标安全底线**：停用、超时、退出或异常终止（`applicationWillTerminate` + `atexit`）都会无条件恢复硬件光标绑定，绝不锁死光标。
+  - **光标安全底线**：停用、超时、退出或异常终止（`applicationWillTerminate` + `atexit`）都会立即释放 `SkyLight` 抑制租期并恢复原生硬件光标，绝不锁死光标。
 
 ---
 
@@ -132,8 +133,8 @@ NOTARY_PROFILE="your-notary-profile" \
 ### 关于私有系统框架的透明说明
 macOS 公开 API 没有开放内建屏旋转和底层 Dock 手势重写，SpinMac 在运行时动态加载三个系统框架：
 - `MonitorPanel.framework`（`MPDisplay.setOrientation:`）：驱动内建与外接显示器原生旋转。
-- `MultitouchSupport.framework`（`MTDeviceCreateList` 与触控帧回调）：区分触控板与外接鼠标，并驱动实时校准画板。
-- `SkyLight.framework` / `IOKit`（`SLEventCopyIOHIDEvent`、`SLEventSetIOHIDEvent`、`IOHIDEvent*`）：重写多指切桌面与翻页手势向量。
+- `MultitouchSupport.framework`（`MTDeviceCreateList` 与触控帧回调）：按需驱动 120fps 实时方向校准画板。
+- `SkyLight.framework` / `IOKit`（`SLEventCopyIOHIDEvent`、`SLEventSetIOHIDEvent`、`SLSSetLocalEventsSuppressionInterval`、`IOHIDEvent*`）：带内 `SenderID` 同步识别设备、后台光标解耦、亚像素指针积分及多指切桌面与翻页手势重写。
 
 正因为用到了这些私有框架，**SpinMac 通过 GitHub 开源分发，不上架 Mac App Store**。所有符号都在运行时动态探测加载，并保留安全降级路径。
 
@@ -144,7 +145,7 @@ macOS 公开 API 没有开放内建屏旋转和底层 Dock 手势重写，SpinMa
 <details>
 <summary><strong>会影响外接鼠标吗？</strong></summary>
 
-不会。SpinMac 只有在检测到目标触控板有真实硬件触摸接触时，才会转换指针和连续滚轮，外接有线或蓝牙鼠标永远原样透传。
+不会。SpinMac 通过每条事件自带的 `IOHIDEvent` `SenderID`（`IORegistryEntryID`）同步区分触控板与鼠标；一检测到外接有线或蓝牙鼠标就会瞬时释放光标解耦并原样透传。
 </details>
 
 <details>
@@ -156,7 +157,7 @@ macOS 公开 API 没有开放内建屏旋转和底层 Dock 手势重写，SpinMa
 <details>
 <summary><strong>万一 App 意外退出，光标会卡死吗？</strong></summary>
 
-不会。SpinMac 同时注册了 `applicationWillTerminate` 和 C 层 `atexit` 兜底钩子，任何情况下退出都会无条件恢复 `CGAssociateMouseAndMouseCursorPosition(1)`。
+不会。SpinMac 同时注册了 `applicationWillTerminate` 和 C 层 `atexit` 兜底钩子，任何情况下退出都会将 `SkyLight` 抑制窗归零并停用事件拦截。
 </details>
 
 ---

@@ -137,6 +137,7 @@
 "settings.trackpad.remapScroll" = "2-Finger Scroll & Momentum (Natural Scroll Preserved)";
 "settings.trackpad.remapPageSwipes" = "2-Finger Page Navigation (Safari / Finder)";
 "settings.trackpad.remapDockSwipes" = "3/4-Finger Spaces, Mission Control & App Exposé";
+"settings.trackpad.suppressRotatedZoom" = "Prevent Accidental Pinch & Smart Zoom When Rotated";
 "settings.trackpad.feelSection" = "Pointer & Scroll Feel";
 "settings.trackpad.pointerSpeed" = "Pointer Speed";
 "settings.trackpad.scrollSpeed" = "Scroll Speed";

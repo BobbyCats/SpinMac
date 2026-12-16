@@ -106,21 +106,22 @@ Everything that works upright continues working sideways:
 
 | Input / Gesture | Rotated Behavior |
 | :--- | :--- |
-| **Pointer, Clicks & 3-Finger Drag** | HID-level delta rotation, multi-display virtual cursor clamping, and synchronized left/right/middle clicks |
+| **Pointer, Clicks & 3-Finger Drag** | Sub-pixel HID delta integration, recoil-free background cursor decoupling, multi-display clamping, and synchronized clicks |
 | **2-Finger Scroll & Momentum** | Continuous scroll and inertia vectors rotated smoothly while respecting your Natural Scrolling preference |
 | **2-Finger Page Swipes** | Forward and back navigation gestures aligned to visual left/right in Safari, Chrome, and Finder |
 | **3/4-Finger Spaces & Mission Control** | Rewrites both `CGEvent` and underlying `IOHIDEvent` Dock-swipe vectors so Spaces, Mission Control, and App Exposé follow your fingers |
-| **External Mice** | Hardware contact gating keeps USB/Bluetooth mice and discrete scroll wheels completely untouched |
+| **Rotated Pinch & Smart-Zoom Guard** | Optional guard (on by default when rotated) suppresses accidental palm-edge pinch-to-zoom and 2-finger smart zoom; automatically passes through at `0°` |
+| **External Mice** | Synchronous in-band `IOHIDEvent` `SenderID` classification keeps USB/Bluetooth mice and discrete scroll wheels completely untouched |
 
 ### 4. Native Menu Bar Craft & 120fps Calibration
 - **Left-Click Popover + Right-Click Tray Menu** — Left-click opens the native Control Center popover with a live dual-body silhouette and instant `EN / 中` bilingual toggle. Right-click opens a native macOS `NSMenu` for one-click angle switching, Trackpad Mode, Language, Settings, and Quit.
 - **120fps Live Calibration & Swipe-Up Auto-Calibrate** — Open **Settings → Calibration** to inspect live raw vs. mapped finger trails on a SwiftUI `Canvas`. Unsure whether your setup is `90°` or `270°`? Click **Swipe Up to Auto-Calibrate**, swipe visually upward once, and SpinMac locks in the angle automatically.
 - **Zero Background Drag & Cursor Safety Net**:
-  - **0.0% Idle CPU**: At `0°` or in `Off` mode, both event taps are disabled and hardware touch callbacks stop completely via reference-counted leases.
+  - **0.0% Idle CPU**: At `0°` or in `Off` mode, both event taps are disabled; normal rotated input uses in-band `IOHIDEvent` `SenderID`s so `MultitouchSupport` hardware callbacks run strictly while the Calibration canvas is open.
   - **Dedicated Event Thread**: `CGEventTap` runs on an isolated `.userInteractive` `CFRunLoop` thread so UI animations never stall cursor motion.
   - **10-Second Rollback HUD**: Switching away from `0°` shows a centered confirmation HUD (`Return` to keep, `Esc` to revert immediately, auto-reverts after 10s).
   - **Built-in Lightweight Updater**: Checks for new releases silently at most once every 24 hours (zero background update daemon, 0.0% idle CPU) with automatic GitHub / China mirror fallback and mandatory in-app `CryptoKit` SHA-256 verification before opening any downloaded `.dmg`.
-  - **Unconditional Cursor Recovery**: Both `applicationWillTerminate` and a C-level `atexit` hook re-associate the hardware cursor on exit.
+  - **Unconditional Cursor Recovery**: Both `applicationWillTerminate` and a C-level `atexit` hook immediately release SkyLight warp-suppression cursor decoupling on exit.
 
 ---
 
@@ -133,8 +134,8 @@ Everything that works upright continues working sideways:
 ### Transparency on Private macOS Frameworks
 Public macOS APIs do not expose built-in display rotation or raw Dock-swipe HID subtrees, so SpinMac dynamically loads three system frameworks at runtime:
 - `MonitorPanel.framework` (`MPDisplay.setOrientation:`) — built-in and external display rotation.
-- `MultitouchSupport.framework` (`MTDeviceCreateList` and contact frames) — distinguishes trackpads from external mice and feeds live touch calibration.
-- `SkyLight.framework` / `IOKit` (`SLEventCopyIOHIDEvent`, `SLEventSetIOHIDEvent`, `IOHIDEvent*`) — rotates multi-finger Dock and navigation gesture vectors.
+- `MultitouchSupport.framework` (`MTDeviceCreateList` and contact frames) — drives the on-demand 120fps live touch calibration canvas.
+- `SkyLight.framework` / `IOKit` (`SLEventCopyIOHIDEvent`, `SLEventSetIOHIDEvent`, `SLSSetLocalEventsSuppressionInterval`, `IOHIDEvent*`) — synchronous in-band `SenderID` trackpad detection, background cursor decoupling, sub-pixel pointer integration, and multi-finger Dock/page gesture rewriting.
 
 Because of these private frameworks, **SpinMac is distributed on GitHub rather than the Mac App Store.** Every symbol is resolved dynamically with safe fallbacks.
 
@@ -145,7 +146,7 @@ Because of these private frameworks, **SpinMac is distributed on GitHub rather t
 <details>
 <summary><strong>Will SpinMac interfere with my external mouse?</strong></summary>
 
-No. Pointer and continuous scroll transforms only run while `MultitouchSupport.framework` reports live contact on a targeted trackpad. External USB/Bluetooth mice and discrete scroll wheels always pass through untouched.
+No. SpinMac classifies every input event synchronously via its in-band `IOHIDEvent` `SenderID` (`IORegistryEntryID`). External USB/Bluetooth mice immediately release cursor decoupling and pass through untouched.
 </details>
 
 <details>
@@ -157,7 +158,7 @@ In default **Linked** mode with **Built-in Trackpad Only** scope, rotating an ex
 <details>
 <summary><strong>Can my cursor get stuck if SpinMac quits unexpectedly?</strong></summary>
 
-No. SpinMac registers both `applicationWillTerminate` and a C-level `atexit` hook that unconditionally calls `CGAssociateMouseAndMouseCursorPosition(1)` and disables all event taps.
+No. SpinMac registers both `applicationWillTerminate` and a C-level `atexit` hook that unconditionally resets SkyLight's warp-suppression lease to `0.0s` and disables all event taps.
 </details>
 
 ---

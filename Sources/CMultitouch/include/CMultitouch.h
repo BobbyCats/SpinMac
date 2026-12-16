@@ -24,16 +24,10 @@ typedef struct {
     SMMultitouchFinger fingers[16];
 } SMMultitouchFrame;
 
-typedef struct {
-    uint64_t deviceID;
-    bool isBuiltIn;
-} SMMultitouchDeviceInfo;
-
 typedef void (*SMMultitouchFrameCallback)(const SMMultitouchFrame *frame, void *context);
 
 bool sm_mt_start(SMMultitouchFrameCallback callback, void *context);
 void sm_mt_stop(void);
-int32_t sm_mt_list_devices(SMMultitouchDeviceInfo *outDevices, int32_t maxDevices);
 
 #ifdef __cplusplus
 }

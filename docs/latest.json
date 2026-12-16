@@ -1,19 +1,21 @@
 {
-  "version": "0.2.6",
-  "build": 8,
-  "pubDate": "2026-11-25T07:33:59Z",
+  "version": "0.2.7",
+  "build": 9,
+  "pubDate": "2026-12-16T03:48:01Z",
   "minMacOS": "14.0",
-  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.6",
-  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.6/SpinMac-0.2.6-universal.dmg",
-  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.6-universal.dmg",
-  "sha256": "383b93d731a9a90f1113069ec2e1ff6a45da20fd4c21027625837ef72e336bd9",
-  "sizeBytes": 2485253,
+  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.7",
+  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.7/SpinMac-0.2.7-universal.dmg",
+  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.7-universal.dmg",
+  "sha256": "4f921ed8535cb73dd01f497b8e25dfa4dcc727e3294d64e153c19e8053bc1941",
+  "sizeBytes": 2507431,
   "notes_en": [
-    "Replaced Settings window TabView with a true native macOS Preference NSToolbar (crisp SF Symbol icons, zero top-section clipping, smooth per-tab sizing)",
-    "Added a dedicated About SpinMac tab (plus right-click menu shortcut) with author info, X (@BobbyCat2025), GitHub repo & Issues links, one-click sanitized diagnostics copy, optional coffee tip sheet, and eye-health note"
+    "Fixed rotated pointer jitter and unintentional macOS Shake-to-Locate cursor enlargement via SkyLight warp-suppression decoupling, VBL recoil cancellation, and sub-pixel float integration",
+    "Switched device routing to synchronous in-band IOHIDEvent SenderID classification (zero background Multitouch polling during normal rotated use, instant pass-through for external mice)",
+    "Added rotated pinch-to-zoom and two-finger smart-zoom guard (enabled by default when rotated, automatically bypassed at 0°)"
   ],
   "notes_zh": [
-    "设置窗口重构为标准 macOS 原生偏好设置 NSToolbar（带图标+文字居中顶栏、彻底修复首段被裁切问题、按页签平滑自适应高度）",
-    "新增「关于 SpinMac」页签与右键快捷入口，展示作者信息、X (@BobbyCat2025)、GitHub 仓库与问题反馈、一键复制脱敏诊断信息、可选赞赏码弹窗与护眼提醒"
+    "修复旋转态触控板指针锯齿抖动与误触发系统「摇晃鼠标指针以定位」放大问题：改走 SkyLight 后台抑制租期真解耦、首帧未旋转反冲抵消与亚像素浮点积分",
+    "设备分流升级为带内 IOHIDEvent SenderID 0ms 同步识别（日常旋转态零后台多点触控轮询线程，外接鼠标一触即放原样透传）",
+    "新增「旋转态抑制双指误捏合与双击智能放大」开关（旋转态默认开启，切回 0° 自动原样放行，无损兼容旧版配置）"
   ]
 }
