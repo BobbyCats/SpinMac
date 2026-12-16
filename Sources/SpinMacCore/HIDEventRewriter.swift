@@ -5,7 +5,8 @@ import Foundation
 public enum HIDInputDeviceKind: Equatable, Sendable {
     case builtInTrackpad
     case externalTrackpad
-    case nonTrackpad
+    case externalMouse
+    case otherHID
     case noSender
     case unknownSender
 
@@ -13,7 +14,7 @@ public enum HIDInputDeviceKind: Equatable, Sendable {
         switch self {
         case .builtInTrackpad: return scope.matches(isBuiltIn: true)
         case .externalTrackpad: return scope.matches(isBuiltIn: false)
-        case .nonTrackpad, .noSender, .unknownSender: return false
+        case .externalMouse, .otherHID, .noSender, .unknownSender: return false
         }
     }
 }
@@ -172,15 +173,26 @@ public final class HIDEventRewriter: @unchecked Sendable {
             let pPage = (copyProperty(svc, "PrimaryUsagePage" as CFString)?.takeRetainedValue() as? Int) ?? 0
             let pUsage = (copyProperty(svc, "PrimaryUsage" as CFString)?.takeRetainedValue() as? Int) ?? 0
             var isDigitizerPad = (pPage == 13 && (pUsage == 12 || pUsage == 5))
-            if !isDigitizerPad,
-               let pairs = copyProperty(svc, "DeviceUsagePairs" as CFString)?.takeRetainedValue() as? [[String: Any]] {
-                isDigitizerPad = pairs.contains {
-                    (($0["DeviceUsagePage"] as? Int) == 13) && ([5, 12].contains(($0["DeviceUsage"] as? Int) ?? 0))
+            var isPointingMouse = (pPage == 1 && (pUsage == 2 || pUsage == 1))
+            if let pairs = copyProperty(svc, "DeviceUsagePairs" as CFString)?.takeRetainedValue() as? [[String: Any]] {
+                if !isDigitizerPad {
+                    isDigitizerPad = pairs.contains {
+                        (($0["DeviceUsagePage"] as? Int) == 13) && ([5, 12].contains(($0["DeviceUsage"] as? Int) ?? 0))
+                    }
+                }
+                if !isPointingMouse {
+                    isPointingMouse = pairs.contains {
+                        (($0["DeviceUsagePage"] as? Int) == 1) && ([1, 2].contains(($0["DeviceUsage"] as? Int) ?? 0))
+                    }
                 }
             }
-            updated[regID] = (isDigitizerPad || product.localizedCaseInsensitiveContains("trackpad"))
-                ? (builtIn ? .builtInTrackpad : .externalTrackpad)
-                : .nonTrackpad
+            if isDigitizerPad || product.localizedCaseInsensitiveContains("trackpad") {
+                updated[regID] = builtIn ? .builtInTrackpad : .externalTrackpad
+            } else if isPointingMouse && !builtIn {
+                updated[regID] = .externalMouse
+            } else {
+                updated[regID] = .otherHID
+            }
         }
 
         cacheLock.lock()
@@ -190,9 +202,13 @@ public final class HIDEventRewriter: @unchecked Sendable {
 
     /// O(1) non-blocking classification inside event taps; unknown hot-plugged devices trigger async rescan off-tap.
     public func classifyDevice(for event: CGEvent) -> HIDInputDeviceKind {
-        guard let copyHIDEvent, let getSenderID, let root = copyHIDEvent(event) else { return .noSender }
+        guard let copyHIDEvent, let root = copyHIDEvent(event) else { return .noSender }
         defer { Unmanaged<AnyObject>.fromOpaque(root).release() }
+        return classifyRootNode(root)
+    }
 
+    private func classifyRootNode(_ root: UnsafeMutableRawPointer) -> HIDInputDeviceKind {
+        guard let getSenderID else { return .noSender }
         var sender = getSenderID(root)
         if sender == 0 {
             visitHIDTree(root) { node, _ in
@@ -242,27 +258,6 @@ public final class HIDEventRewriter: @unchecked Sendable {
             }
         }
         return foundZoom
-    }
-
-    public func rewritePointerHIDEvent(on event: CGEvent, transform: AxisTransform, speed: Double) {
-        guard let copyHIDEvent, let getFloat, let setFloat, let setHIDEvent,
-              let root = copyHIDEvent(event) else { return }
-        defer { Unmanaged<AnyObject>.fromOpaque(root).release() }
-
-        var mutated = false
-        visitHIDTree(root) { node, type in
-            if type == Self.kIOHIDEventTypePointer {
-                let x = getFloat(node, Self.kIOHIDEventFieldPointerX)
-                let y = getFloat(node, Self.kIOHIDEventFieldPointerY)
-                if x != 0 || y != 0 {
-                    let out = transform.transformScreenDelta(dx: x, dy: y)
-                    setFloat(node, Self.kIOHIDEventFieldPointerX, out.dx * speed)
-                    setFloat(node, Self.kIOHIDEventFieldPointerY, out.dy * speed)
-                    mutated = true
-                }
-            }
-        }
-        if mutated { setHIDEvent(event, root) }
     }
 
     public func rewriteScrollHIDEvent(on event: CGEvent, transform: AxisTransform, speed: Double) {

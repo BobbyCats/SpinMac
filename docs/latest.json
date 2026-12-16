@@ -1,21 +1,21 @@
 {
-  "version": "0.2.7",
-  "build": 9,
-  "pubDate": "2026-12-16T03:48:01Z",
+  "version": "0.2.8",
+  "build": 10,
+  "pubDate": "2026-12-16T05:22:08Z",
   "minMacOS": "14.0",
-  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.7",
-  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.7/SpinMac-0.2.7-universal.dmg",
-  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.7-universal.dmg",
-  "sha256": "4f921ed8535cb73dd01f497b8e25dfa4dcc727e3294d64e153c19e8053bc1941",
-  "sizeBytes": 2507431,
+  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.8",
+  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.8/SpinMac-0.2.8-universal.dmg",
+  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.8-universal.dmg",
+  "sha256": "0505b178a5059a4cdc2b5fa01df07797d646d0e4004a6d7ba24e59a0e87808c5",
+  "sizeBytes": 2514957,
   "notes_en": [
-    "Fixed rotated pointer jitter and unintentional macOS Shake-to-Locate cursor enlargement via SkyLight warp-suppression decoupling, VBL recoil cancellation, and sub-pixel float integration",
-    "Switched device routing to synchronous in-band IOHIDEvent SenderID classification (zero background Multitouch polling during normal rotated use, instant pass-through for external mice)",
-    "Added rotated pinch-to-zoom and two-finger smart-zoom guard (enabled by default when rotated, automatically bypassed at 0°)"
+    "Eliminated rotated trackpad harmonic jitter by canceling SkyLight _EVGSetMouseLocation warp-delta feedback before axis rotation",
+    "Fixed unintentional macOS Shake-to-Locate cursor enlargement by pinning rotated coordinates across all companion Digitizer & Force Touch Pressure events (CGEventType 28–38)",
+    "Isolated external-mouse detection from non-mouse HID sensors (ALS, keyboard, force sensors) and hardened mid-stroke modifier-key decoupling recovery"
   ],
   "notes_zh": [
-    "修复旋转态触控板指针锯齿抖动与误触发系统「摇晃鼠标指针以定位」放大问题：改走 SkyLight 后台抑制租期真解耦、首帧未旋转反冲抵消与亚像素浮点积分",
-    "设备分流升级为带内 IOHIDEvent SenderID 0ms 同步识别（日常旋转态零后台多点触控轮询线程，外接鼠标一触即放原样透传）",
-    "新增「旋转态抑制双指误捏合与双击智能放大」开关（旋转态默认开启，切回 0° 自动原样放行，无损兼容旧版配置）"
+    "彻底消除 90°/270° 旋转态触控板移动抖动与偏航：在旋转前精确抵消 SkyLight 底层 _EVGSetMouseLocation 的瞬移位移反向回灌分量",
+    "根治移动指针误触发系统「放大鼠标」（摇晃鼠标指针以定位）：统一拦截并同步钉死 Digitizer 与 Force Touch 压力等全部伴生事件（CGEventType 28–38）的旋转坐标",
+    "细分外接鼠标与非鼠标 HID 传感器（环境光、键盘、压力传感器等）识别边界，并加固修饰键/切应用时的连续笔画解耦恢复"
   ]
 }

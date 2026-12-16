@@ -219,13 +219,18 @@ public final class TrackpadEngine: @unchecked Sendable {
     }
 
     private func installTaps(on runLoop: CFRunLoop, boxPtr: UnsafeMutableRawPointer) -> Bool {
-        let hidTypes: [CGEventType] = [
+        let baseHIDTypes: [CGEventType] = [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
             .flagsChanged,
-            HIDEventRewriter.rawGestureEventType,
         ]
-        let hidMask = hidTypes.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        var hidMask = baseHIDTypes.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        // Intercept ALL `type > 27` events observed by SkyLight `_PKGFindCursorEventObserver` (`28...38`:
+        // Digitizer/Gesture `29`, Magnify `30`, Swipe `31`, Rotate `32`, SmartMagnify `33`, Force Touch Pressure `34`, etc.)
+        // so companion events never leak stale pre-warp `event.location` values that trigger Shake-to-Locate.
+        for rawType: UInt32 in 28...38 {
+            hidMask |= (CGEventMask(1) << rawType)
+        }
 
         guard let createdHIDTap = CGEvent.tapCreate(
             tap: .cghidEventTap,
@@ -294,19 +299,26 @@ public final class TrackpadEngine: @unchecked Sendable {
 
     private func rearmDecouplingAfterSystemReset() {
         let now = CFAbsoluteTimeGetCurrent()
+        let currentCursor = CGEvent(source: nil)?.location
         lock.lock()
-        let shouldCheck = config.isActive && config.remapPointer && integrator.isDecoupled && (now - integrator.lastWarpTime) < 3.0
-        let pin = integrator.lastWarpedPoint
+        guard config.isActive && config.remapPointer else {
+            lock.unlock()
+            return
+        }
+        let target = integrator.rearmTargetAfterSystemReset(
+            currentCursor: currentCursor,
+            displayBounds: displayBoundsCache,
+            now: now
+        )
         lock.unlock()
 
-        guard shouldCheck,
-              let current = CGEvent(source: nil)?.location,
-              hypot(current.x - pin.x, current.y - pin.y) <= 1.5 else { return }
-        HIDEventRewriter.shared.performDecoupledWarp(to: pin, leaseSeconds: PointerIntegrator.suppressionLeaseSeconds)
+        if let target {
+            HIDEventRewriter.shared.performDecoupledWarp(to: target, leaseSeconds: PointerIntegrator.suppressionLeaseSeconds)
+        }
     }
 
     private func recordRealDeviceIfKnown(_ kind: HIDInputDeviceKind) {
-        guard kind == .builtInTrackpad || kind == .externalTrackpad || kind == .nonTrackpad else { return }
+        guard kind == .builtInTrackpad || kind == .externalTrackpad || kind == .externalMouse else { return }
         lock.lock()
         lastKnownRealDevice = kind
         lock.unlock()
@@ -316,8 +328,7 @@ public final class TrackpadEngine: @unchecked Sendable {
         switch deviceKind {
         case .builtInTrackpad, .externalTrackpad:
             return deviceKind.matches(scope: scope)
-        case .nonTrackpad, .unknownSender:
-            // Unknown hot-plugged SenderID is NEVER rotated (prevents rotating newly plugged external mice).
+        case .externalMouse, .otherHID, .unknownSender:
             return false
         case .noSender:
             guard allowSessionContinuation else { return false }
@@ -371,57 +382,34 @@ public final class TrackpadEngine: @unchecked Sendable {
         }
 
         let now = CFAbsoluteTimeGetCurrent()
-        let deviceKind = HIDEventRewriter.shared.classifyDevice(for: event)
-        recordRealDeviceIfKnown(deviceKind)
-
-        let allowNoSenderGesture = (type == HIDEventRewriter.rawGestureEventType)
-        guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: allowNoSenderGesture) else {
-            if deviceKind == .nonTrackpad || deviceKind == .unknownSender {
-                releaseHardwareDecoupling(at: event.location)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
         let transform = AxisTransform(config: cfg)
 
-        if type == HIDEventRewriter.rawGestureEventType {
-            if cfg.suppressRotatedZoom && cfg.angle != .deg0 && HIDEventRewriter.shared.isZoomGestureEvent(event) {
-                return nil
-            }
-            if cfg.remapDockSwipes,
-               event.getIntegerValueField(HIDEventRewriter.cgFieldGestureHIDType) == HIDEventRewriter.gestureSubtypeDockSwipe {
-                HIDEventRewriter.shared.rewriteGestureEvent(event, transform: transform, remapDockSwipes: true, remapPageSwipes: false)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
         switch type {
-        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
-            lock.lock()
-            let pinned = integrator.currentPinnedLocation(fallback: event.location, now: now)
-            lock.unlock()
-            event.location = pinned
-            return Unmanaged.passUnretained(event)
-
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let deviceKind = HIDEventRewriter.shared.classifyDevice(for: event)
+            recordRealDeviceIfKnown(deviceKind)
+
+            let allowContinuation = (type != .mouseMoved)
+            guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: allowContinuation) else {
+                if deviceKind == .externalMouse {
+                    releaseHardwareDecoupling(at: event.location)
+                    lock.lock()
+                    integrator.observeExternalPointerLocation(event.location)
+                    lock.unlock()
+                }
+                return Unmanaged.passUnretained(event)
+            }
             guard cfg.remapPointer else {
                 releaseHardwareDecoupling(at: event.location)
                 return Unmanaged.passUnretained(event)
             }
 
-            let raw = PointerIntegrator.extractRawScreenDelta(
+            let raw = PointerIntegrator.extractAcceleratedScreenDelta(
                 intDX: event.getIntegerValueField(.mouseEventDeltaX),
                 intDY: event.getIntegerValueField(.mouseEventDeltaY),
                 subpixelDX: event.getDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaX),
                 subpixelDY: event.getDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaY)
             )
-            if raw.dx == 0 && raw.dy == 0 {
-                return Unmanaged.passUnretained(event)
-            }
-
-            let rotated = transform.transformScreenDelta(dx: raw.dx, dy: raw.dy)
-            let dx = rotated.dx * cfg.pointerSpeed
-            let dy = rotated.dy * cfg.pointerSpeed
 
             lock.lock()
             guard config.isActive && config.remapPointer else {
@@ -433,8 +421,8 @@ public final class TrackpadEngine: @unchecked Sendable {
                 eventLocation: event.location,
                 rawScreenDX: raw.dx,
                 rawScreenDY: raw.dy,
-                rotatedDX: dx,
-                rotatedDY: dy,
+                transform: transform,
+                pointerSpeed: cfg.pointerSpeed,
                 displayBounds: bounds,
                 now: now
             )
@@ -450,14 +438,62 @@ public final class TrackpadEngine: @unchecked Sendable {
             event.location = outcome.warpPoint
             event.setIntegerValueField(.mouseEventDeltaX, value: outcome.integerDeltaX)
             event.setIntegerValueField(.mouseEventDeltaY, value: outcome.integerDeltaY)
-            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaX, value: dx)
-            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaY, value: dy)
-            HIDEventRewriter.shared.rewritePointerHIDEvent(on: event, transform: transform, speed: cfg.pointerSpeed)
+            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaX, value: outcome.rotatedSubpixelDX)
+            event.setDoubleValueField(HIDEventRewriter.cgFieldMouseSubpixelDeltaY, value: outcome.rotatedSubpixelDY)
             return Unmanaged.passUnretained(event)
 
         default:
+            break
+        }
+
+        let deviceKind = HIDEventRewriter.shared.classifyDevice(for: event)
+        recordRealDeviceIfKnown(deviceKind)
+
+        let allowNoSenderContinuation = (type != .mouseMoved)
+        guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: allowNoSenderContinuation) else {
+            if deviceKind == .externalMouse {
+                releaseHardwareDecoupling(at: event.location)
+            }
             return Unmanaged.passUnretained(event)
         }
+
+        if type == HIDEventRewriter.rawGestureEventType {
+            var pinnedLocation = event.location
+            if cfg.remapPointer {
+                lock.lock()
+                let preLockPoint = (config.isActive && config.remapPointer)
+                    ? integrator.preAnchorOnTouchdown(eventLocation: event.location, displayBounds: bounds, now: now)
+                    : nil
+                pinnedLocation = integrator.currentPinnedLocation(fallback: event.location, now: now)
+                lock.unlock()
+                if let preLockPoint {
+                    HIDEventRewriter.shared.performDecoupledWarp(
+                        to: preLockPoint,
+                        leaseSeconds: PointerIntegrator.suppressionLeaseSeconds
+                    )
+                }
+                event.location = pinnedLocation
+            }
+            if cfg.suppressRotatedZoom && cfg.angle != .deg0 && HIDEventRewriter.shared.isZoomGestureEvent(event) {
+                return nil
+            }
+            if cfg.remapDockSwipes,
+               event.getIntegerValueField(HIDEventRewriter.cgFieldGestureHIDType) == HIDEventRewriter.gestureSubtypeDockSwipe {
+                HIDEventRewriter.shared.rewriteGestureEvent(event, transform: transform, remapDockSwipes: true, remapPageSwipes: false)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if cfg.remapPointer,
+           type.rawValue >= 28 || [
+               CGEventType.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+           ].contains(type) {
+            lock.lock()
+            let pinned = integrator.currentPinnedLocation(fallback: event.location, now: now)
+            lock.unlock()
+            event.location = pinned
+        }
+        return Unmanaged.passUnretained(event)
     }
 
     private func handleSessionEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -488,9 +524,15 @@ public final class TrackpadEngine: @unchecked Sendable {
 
             lock.lock()
             if momentumPhase == 0 { lastScrollMatchedScope = directMatch }
-            let shouldRemap = directMatch || (momentumPhase != 0 && lastScrollMatchedScope && deviceKind != .nonTrackpad)
+            let shouldRemap = directMatch || (momentumPhase != 0 && lastScrollMatchedScope && deviceKind != .externalMouse)
+            let pinnedScrollLoc = (shouldRemap && cfg.remapPointer)
+                ? integrator.currentPinnedLocation(fallback: event.location, now: CFAbsoluteTimeGetCurrent())
+                : nil
             lock.unlock()
 
+            if let pinnedScrollLoc {
+                event.location = pinnedScrollLoc
+            }
             guard shouldRemap && cfg.remapScroll else { return Unmanaged.passUnretained(event) }
             let speed = cfg.scrollSpeed
 
@@ -525,6 +567,12 @@ public final class TrackpadEngine: @unchecked Sendable {
         if type == HIDEventRewriter.rawGestureEventType {
             guard matchesTargetTrackpad(deviceKind: deviceKind, scope: cfg.scope, allowSessionContinuation: true) else {
                 return Unmanaged.passUnretained(event)
+            }
+            if cfg.remapPointer {
+                lock.lock()
+                let pinned = integrator.currentPinnedLocation(fallback: event.location, now: CFAbsoluteTimeGetCurrent())
+                lock.unlock()
+                event.location = pinned
             }
             if cfg.suppressRotatedZoom && cfg.angle != .deg0 && HIDEventRewriter.shared.isZoomGestureEvent(event) {
                 return nil

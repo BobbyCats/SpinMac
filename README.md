@@ -106,7 +106,7 @@ Everything that works upright continues working sideways:
 
 | Input / Gesture | Rotated Behavior |
 | :--- | :--- |
-| **Pointer, Clicks & 3-Finger Drag** | Sub-pixel HID delta integration, recoil-free background cursor decoupling, multi-display clamping, and synchronized clicks |
+| **Pointer, Clicks & 3-Finger Drag** | Warp-feedback-free 120Hz sub-pixel integration, background cursor decoupling, companion gesture/pressure coordinate pinning, multi-display clamping, and synchronized clicks |
 | **2-Finger Scroll & Momentum** | Continuous scroll and inertia vectors rotated smoothly while respecting your Natural Scrolling preference |
 | **2-Finger Page Swipes** | Forward and back navigation gestures aligned to visual left/right in Safari, Chrome, and Finder |
 | **3/4-Finger Spaces & Mission Control** | Rewrites both `CGEvent` and underlying `IOHIDEvent` Dock-swipe vectors so Spaces, Mission Control, and App Exposé follow your fingers |

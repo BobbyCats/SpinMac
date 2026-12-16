@@ -31,20 +31,31 @@ public enum CursorClamper {
     }
 }
 
-/// Pure sub-pixel pointer integrator with WindowServer recoil cancellation and screen-edge clamping safety.
+/// Pure pointer integrator paired with SkyLight warp-suppression decoupling.
+/// Cancels `_EVGSetMouseLocation`'s `[0x170]/[0x178]` warp-delta feedback loop (`L_n - L_{n-1}`) before rotation,
+/// ignores lagging in-flight `event.location` during active strokes, and re-anchors cleanly after genuine idle gaps.
 public struct PointerIntegrator: Sendable {
     public static let suppressionLeaseSeconds: Double = 8.0
-    private static let leaseSafeMarginSeconds: Double = 7.2
+    public static let leaseHardExpirySeconds: Double = 7.8
+    private static let touchdownRefreshSeconds: Double = 5.5
+    private static let pipeSettledIdleSeconds: Double = 0.35
+    private static let knownWarpHistoryCapacity = 16
 
     public private(set) var isDecoupled = false
     public private(set) var virtualCursor: CGPoint = .zero
     public private(set) var lastWarpedPoint: CGPoint = .zero
     public private(set) var lastWarpTime: CFTimeInterval = 0
+    public private(set) var lastMoveTime: CFTimeInterval = 0
+
+    private var lastObservedHIDLocation: CGPoint?
+    private var recentWarpedPoints: [CGPoint] = []
 
     public init() {}
 
     public struct StepOutcome: Equatable, Sendable {
         public let warpPoint: CGPoint
+        public let rotatedSubpixelDX: Double
+        public let rotatedSubpixelDY: Double
         public let integerDeltaX: Int64
         public let integerDeltaY: Int64
         public let shouldIssueWarp: Bool
@@ -53,6 +64,93 @@ public struct PointerIntegrator: Sendable {
     public mutating func reset() {
         isDecoupled = false
         lastWarpTime = 0
+        lastMoveTime = 0
+        lastObservedHIDLocation = nil
+        recentWarpedPoints.removeAll(keepingCapacity: true)
+    }
+
+    /// Keeps `lastObservedHIDLocation` synchronized when an external mouse drains `[0x170]/[0x178]`.
+    public mutating func observeExternalPointerLocation(_ location: CGPoint) {
+        lastObservedHIDLocation = location
+    }
+
+    private mutating func recordWarpedPoint(_ point: CGPoint) {
+        if recentWarpedPoints.last == point { return }
+        if recentWarpedPoints.count >= Self.knownWarpHistoryCapacity {
+            recentWarpedPoints.removeFirst()
+        }
+        recentWarpedPoints.append(point)
+    }
+
+    private func isKnownWarpedPoint(_ point: CGPoint) -> Bool {
+        recentWarpedPoints.contains {
+            abs($0.x - point.x) <= 0.5 && abs($0.y - point.y) <= 0.5
+        }
+    }
+
+    /// Pre-locks WindowServer cursor decoupling on initial finger touchdown (`cgType == 29`) without touching
+    /// `lastObservedHIDLocation` (since `cgType == 29` does not drain WindowServer's `[0x170]/[0x178]` accumulators).
+    public mutating func preAnchorOnTouchdown(
+        eventLocation: CGPoint,
+        displayBounds: [CGRect],
+        now: CFTimeInterval
+    ) -> CGPoint? {
+        if isDecoupled && (now - lastWarpTime) < Self.touchdownRefreshSeconds {
+            if (now - lastMoveTime) > Self.pipeSettledIdleSeconds,
+               !isKnownWarpedPoint(eventLocation),
+               hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) > 2.5 {
+                let clamped = CursorClamper.clamp(eventLocation, to: displayBounds)
+                let rounded = CursorClamper.clamp(CGPoint(x: clamped.x.rounded(), y: clamped.y.rounded()), to: displayBounds)
+                virtualCursor = clamped
+                lastWarpedPoint = rounded
+                lastWarpTime = now
+                recordWarpedPoint(rounded)
+                return rounded
+            }
+            return nil
+        }
+
+        let target: CGPoint
+        if !isDecoupled || ((now - lastMoveTime) > Self.pipeSettledIdleSeconds
+                            && !isKnownWarpedPoint(eventLocation)
+                            && hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) > 2.5) {
+            target = CursorClamper.clamp(eventLocation, to: displayBounds)
+            virtualCursor = target
+        } else {
+            target = lastWarpedPoint
+        }
+        let rounded = CursorClamper.clamp(CGPoint(x: target.x.rounded(), y: target.y.rounded()), to: displayBounds)
+        isDecoupled = true
+        lastWarpedPoint = rounded
+        lastWarpTime = now
+        recordWarpedPoint(rounded)
+        return rounded
+    }
+
+    /// Computes the exact warp target to immediately re-establish `[0x1e0] = 1` after macOS resets decoupling
+    /// on modifier keys (`specialKeyNotifyProc`) or app switches (`foregroundSwitchNotifyProc`).
+    public mutating func rearmTargetAfterSystemReset(
+        currentCursor: CGPoint?,
+        displayBounds: [CGRect],
+        now: CFTimeInterval
+    ) -> CGPoint? {
+        guard isDecoupled && (now - lastWarpTime) < Self.leaseHardExpirySeconds else { return nil }
+        let activeStroke = (now - lastMoveTime) <= Self.pipeSettledIdleSeconds
+        let target: CGPoint
+        if activeStroke {
+            target = lastWarpedPoint
+        } else if let currentCursor {
+            let clamped = CursorClamper.clamp(currentCursor, to: displayBounds)
+            let rounded = CursorClamper.clamp(CGPoint(x: clamped.x.rounded(), y: clamped.y.rounded()), to: displayBounds)
+            virtualCursor = clamped
+            target = rounded
+        } else {
+            target = lastWarpedPoint
+        }
+        lastWarpedPoint = target
+        lastWarpTime = now
+        recordWarpedPoint(target)
+        return target
     }
 
     public static func safeInt64(_ value: Double) -> Int64 {
@@ -61,7 +159,8 @@ public struct PointerIntegrator: Sendable {
         return Int64(clamped)
     }
 
-    public static func extractRawScreenDelta(
+    /// Extracts WindowServer's relative delta from `CGEvent.mouseEventDeltaX/Y`.
+    public static func extractAcceleratedScreenDelta(
         intDX: Int64,
         intDY: Int64,
         subpixelDX: Double,
@@ -82,42 +181,141 @@ public struct PointerIntegrator: Sendable {
         eventLocation: CGPoint,
         rawScreenDX: Double,
         rawScreenDY: Double,
-        rotatedDX: Double,
-        rotatedDY: Double,
+        transform: AxisTransform,
+        pointerSpeed: Double,
         displayBounds: [CGRect],
         now: CFTimeInterval
     ) -> StepOutcome {
-        guard rotatedDX.isFinite, rotatedDY.isFinite, rawScreenDX.isFinite, rawScreenDY.isFinite else {
+        guard rawScreenDX.isFinite, rawScreenDY.isFinite, pointerSpeed.isFinite else {
             let safeLoc = CursorClamper.clamp(eventLocation, to: displayBounds)
-            return StepOutcome(warpPoint: safeLoc, integerDeltaX: 0, integerDeltaY: 0, shouldIssueWarp: false)
+            return StepOutcome(
+                warpPoint: safeLoc,
+                rotatedSubpixelDX: 0,
+                rotatedSubpixelDY: 0,
+                integerDeltaX: 0,
+                integerDeltaY: 0,
+                shouldIssueWarp: false
+            )
         }
 
-        let leaseValid = isDecoupled && (now - lastWarpTime) < Self.leaseSafeMarginSeconds
-        let locationMatchesWarp = hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) <= 1.5
-        let needsReanchor = !leaseValid || !locationMatchesWarp
+        let leaseAlive = isDecoupled && (now - lastWarpTime) < Self.leaseHardExpirySeconds
+        let pipeSettled = (now - lastMoveTime) > Self.pipeSettledIdleSeconds
+        let knownWarpLoc = isDecoupled && isKnownWarpedPoint(eventLocation)
+
+        // Cancel SkyLight `_EVGSetMouseLocation` warp delta injected into `[0x170]/[0x178]` on `WSHIDEventDispatchQueue`.
+        let pureDX: Double
+        let pureDY: Double
+        var unexpectedCoupledMove = false
+        var adoptedExternalWarpOrigin = false
+
+        if knownWarpLoc {
+            if let prevHID = lastObservedHIDLocation {
+                pureDX = rawScreenDX - (eventLocation.x - prevHID.x)
+                pureDY = rawScreenDY - (eventLocation.y - prevHID.y)
+            } else {
+                pureDX = rawScreenDX
+                pureDY = rawScreenDY
+            }
+        } else if leaseAlive && !pipeSettled {
+            // `[0x1e0]` dropped mid-stroke (e.g. modifier-key race): prior warp `prevHID -> lastWarpedPoint` was injected,
+            // while coupled move `lastWarpedPoint -> eventLocation` canceled its own `_EVGSetMouseLocation` addition.
+            unexpectedCoupledMove = true
+            if let prevHID = lastObservedHIDLocation {
+                pureDX = rawScreenDX - (lastWarpedPoint.x - prevHID.x)
+                pureDY = rawScreenDY - (lastWarpedPoint.y - prevHID.y)
+            } else {
+                pureDX = rawScreenDX
+                pureDY = rawScreenDY
+            }
+        } else if leaseAlive, let prevHID = lastObservedHIDLocation {
+            let dLocX = eventLocation.x - prevHID.x
+            let dLocY = eventLocation.y - prevHID.y
+            let dLocNorm = hypot(dLocX, dLocY)
+            let rawNorm = hypot(rawScreenDX, rawScreenDY)
+            if dLocNorm > 2.5 && hypot(rawScreenDX - dLocX, rawScreenDY - dLocY) < max(rawNorm * 0.5, 2.0) {
+                pureDX = rawScreenDX - dLocX
+                pureDY = rawScreenDY - dLocY
+                adoptedExternalWarpOrigin = true
+            } else {
+                pureDX = rawScreenDX
+                pureDY = rawScreenDY
+            }
+        } else if isDecoupled, let prevHID = lastObservedHIDLocation {
+            // Lease expired (> 7.8s): check if previous stroke's final warp `prevHID -> lastWarpedPoint` was still buffered in `[0x170]/[0x178]`.
+            let trailX = lastWarpedPoint.x - prevHID.x
+            let trailY = lastWarpedPoint.y - prevHID.y
+            let candidateDX = rawScreenDX - trailX
+            let candidateDY = rawScreenDY - trailY
+            let expectedCoupled = CursorClamper.clamp(
+                CGPoint(x: lastWarpedPoint.x + candidateDX, y: lastWarpedPoint.y + candidateDY),
+                to: displayBounds
+            )
+            if hypot(eventLocation.x - expectedCoupled.x, eventLocation.y - expectedCoupled.y) <= 2.5 {
+                pureDX = candidateDX
+                pureDY = candidateDY
+            } else {
+                pureDX = rawScreenDX
+                pureDY = rawScreenDY
+            }
+        } else {
+            pureDX = rawScreenDX
+            pureDY = rawScreenDY
+        }
+
+        lastObservedHIDLocation = eventLocation
+
+        let externallyRelocated = pipeSettled && isDecoupled && !knownWarpLoc
+            && hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) > 2.5
+
+        if pureDX == 0 && pureDY == 0 && leaseAlive && !unexpectedCoupledMove && !externallyRelocated {
+            let refreshLease = (now - lastWarpTime) >= 1.0
+            if refreshLease {
+                lastWarpTime = now
+                recordWarpedPoint(lastWarpedPoint)
+            }
+            return StepOutcome(
+                warpPoint: lastWarpedPoint,
+                rotatedSubpixelDX: 0,
+                rotatedSubpixelDY: 0,
+                integerDeltaX: 0,
+                integerDeltaY: 0,
+                shouldIssueWarp: refreshLease
+            )
+        }
+
+        let rotated = transform.transformScreenDelta(dx: pureDX, dy: pureDY)
+        let rotatedDX = rotated.dx * pointerSpeed
+        let rotatedDY = rotated.dy * pointerSpeed
 
         let baseOrigin: CGPoint
         let previousPixel: CGPoint
-        if !needsReanchor {
+        let forceWarp: Bool
+
+        if leaseAlive && !externallyRelocated {
             baseOrigin = virtualCursor
             previousPixel = lastWarpedPoint
-        } else if isDecoupled {
-            // Check if WindowServer simply moved unrotated from `lastWarpedPoint` (clamped at display edges).
-            // Preserves exact edge origin without bouncing inward when sliding along a screen boundary.
+            forceWarp = unexpectedCoupledMove
+        } else if adoptedExternalWarpOrigin {
+            baseOrigin = CursorClamper.clamp(eventLocation, to: displayBounds)
+            previousPixel = CGPoint(x: baseOrigin.x.rounded(), y: baseOrigin.y.rounded())
+            forceWarp = true
+        } else if isDecoupled && !externallyRelocated {
             let expectedUnrotated = CursorClamper.clamp(
-                CGPoint(x: lastWarpedPoint.x + rawScreenDX, y: lastWarpedPoint.y + rawScreenDY),
+                CGPoint(x: lastWarpedPoint.x + pureDX, y: lastWarpedPoint.y + pureDY),
                 to: displayBounds
             )
             if hypot(eventLocation.x - expectedUnrotated.x, eventLocation.y - expectedUnrotated.y) <= 2.5 {
                 baseOrigin = virtualCursor
                 previousPixel = lastWarpedPoint
             } else {
-                baseOrigin = Self.recoverPreMoveOrigin(eventLocation: eventLocation, rawDX: rawScreenDX, rawDY: rawScreenDY, bounds: displayBounds)
+                baseOrigin = Self.recoverPreMoveOrigin(eventLocation: eventLocation, rawDX: pureDX, rawDY: pureDY, bounds: displayBounds)
                 previousPixel = CGPoint(x: baseOrigin.x.rounded(), y: baseOrigin.y.rounded())
             }
+            forceWarp = true
         } else {
-            baseOrigin = Self.recoverPreMoveOrigin(eventLocation: eventLocation, rawDX: rawScreenDX, rawDY: rawScreenDY, bounds: displayBounds)
+            baseOrigin = Self.recoverPreMoveOrigin(eventLocation: eventLocation, rawDX: pureDX, rawDY: pureDY, bounds: displayBounds)
             previousPixel = CGPoint(x: baseOrigin.x.rounded(), y: baseOrigin.y.rounded())
+            forceWarp = true
         }
 
         let clamped = CursorClamper.clamp(CGPoint(x: baseOrigin.x + rotatedDX, y: baseOrigin.y + rotatedDY), to: displayBounds)
@@ -125,16 +323,25 @@ public struct PointerIntegrator: Sendable {
 
         let stepX = Self.safeInt64(rounded.x - previousPixel.x)
         let stepY = Self.safeInt64(rounded.y - previousPixel.y)
-        let shouldWarp = needsReanchor || rounded != lastWarpedPoint || (now - lastWarpTime) >= 1.0
+        let shouldWarp = forceWarp || rounded != lastWarpedPoint || (now - lastWarpTime) >= 1.0
 
         virtualCursor = clamped
         isDecoupled = true
+        lastMoveTime = now
         if shouldWarp {
             lastWarpedPoint = rounded
             lastWarpTime = now
+            recordWarpedPoint(rounded)
         }
 
-        return StepOutcome(warpPoint: rounded, integerDeltaX: stepX, integerDeltaY: stepY, shouldIssueWarp: shouldWarp)
+        return StepOutcome(
+            warpPoint: rounded,
+            rotatedSubpixelDX: rotatedDX,
+            rotatedSubpixelDY: rotatedDY,
+            integerDeltaX: stepX,
+            integerDeltaY: stepY,
+            shouldIssueWarp: shouldWarp
+        )
     }
 
     private static func recoverPreMoveOrigin(
@@ -157,10 +364,12 @@ public struct PointerIntegrator: Sendable {
     }
 
     public func currentPinnedLocation(fallback eventLocation: CGPoint, now: CFTimeInterval) -> CGPoint {
-        if isDecoupled,
-           (now - lastWarpTime) < Self.leaseSafeMarginSeconds,
-           hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) <= 2.0 {
-            return lastWarpedPoint
+        if isDecoupled && (now - lastWarpTime) < Self.leaseHardExpirySeconds {
+            if (now - lastMoveTime) <= Self.pipeSettledIdleSeconds
+                || isKnownWarpedPoint(eventLocation)
+                || hypot(eventLocation.x - lastWarpedPoint.x, eventLocation.y - lastWarpedPoint.y) <= 2.5 {
+                return lastWarpedPoint
+            }
         }
         return eventLocation
     }

@@ -224,17 +224,18 @@ struct SpinMacCoreTests {
         }
     }
 
-    @Test("PointerIntegrator cancels unrotated WindowServer VBL recoil and accumulates sub-pixel motion")
+    @Test("PointerIntegrator cancels unrotated WindowServer VBL recoil, warp-delta feedback, and accumulates sub-pixel motion")
     func pointerIntegratorRecoilAndSubpixel() {
         let bounds = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let deg270 = AxisTransform(angle: .deg270)
         var integrator = PointerIntegrator()
 
-        // Frame 1 (touchdown from (500, 500)): WindowServer moved cursor unrotated +12 in X -> (512, 500).
+        // Frame 1 (coupled touchdown from (500, 500)): WindowServer moved cursor unrotated +12 in X -> (512, 500).
         // At 270°, physical (+12, 0) maps to visual UP (0, -12). Must land at (500, 488), zero X drift!
         let f1 = integrator.step(
             eventLocation: CGPoint(x: 512, y: 500),
             rawScreenDX: 12, rawScreenDY: 0,
-            rotatedDX: 0, rotatedDY: -12,
+            transform: deg270, pointerSpeed: 1.0,
             displayBounds: bounds, now: 100.0
         )
         #expect(f1.warpPoint == CGPoint(x: 500, y: 488))
@@ -242,48 +243,49 @@ struct SpinMacCoreTests {
         #expect(f1.integerDeltaY == -12)
         #expect(f1.shouldIssueWarp == true)
 
-        // Sub-pixel micro-aiming while decoupled: three +0.35pt Y steps accumulate cleanly without loss.
+        // Frame 1 warped (512, 500) -> (500, 488), so SkyLight `_EVGSetMouseLocation` injects (-12, -12) into `[0x170]/[0x178]`.
+        // Sub-pixel micro-aiming (+0.35pt physical Y -> +0.35pt visual X at 270°) arrives on top of (-12, -12):
         let s1 = integrator.step(
             eventLocation: CGPoint(x: 500, y: 488),
-            rawScreenDX: 0, rawScreenDY: 0.35,
-            rotatedDX: 0, rotatedDY: 0.35,
+            rawScreenDX: -12, rawScreenDY: -12 + 0.35,
+            transform: deg270, pointerSpeed: 1.0,
             displayBounds: bounds, now: 100.01
         )
         #expect(s1.warpPoint == CGPoint(x: 500, y: 488))
         #expect(s1.shouldIssueWarp == false)
 
+        // Next frame at (500, 488) has zero warp injection (0, 0) + another +0.35pt physical Y -> crosses 0.5 rounding to X = 501!
         let s2 = integrator.step(
             eventLocation: CGPoint(x: 500, y: 488),
             rawScreenDX: 0, rawScreenDY: 0.35,
-            rotatedDX: 0, rotatedDY: 0.35,
+            transform: deg270, pointerSpeed: 1.0,
             displayBounds: bounds, now: 100.02
         )
-        #expect(s2.warpPoint == CGPoint(x: 500, y: 489))
-        #expect(s2.integerDeltaY == 1)
+        #expect(s2.warpPoint == CGPoint(x: 501, y: 488))
+        #expect(s2.integerDeltaX == 1)
         #expect(s2.shouldIssueWarp == true)
 
-        // External mouse moves cursor to (1100, 720); next rotated trackpad stroke (+6, 0) -> (1106, 720)
-        // must re-anchor at (1100, 720) + (0, -6) = (1100, 714) without snapping back to (500, 489).
+        // External mouse moves cursor while idle (> 0.35s) to (1100, 720);
+        // next rotated trackpad stroke (+6, 0) -> (1106, 720) re-anchors at (1100, 714).
+        integrator.reset()
+        integrator.observeExternalPointerLocation(CGPoint(x: 1100, y: 720))
         let handoff = integrator.step(
             eventLocation: CGPoint(x: 1106, y: 720),
             rawScreenDX: 6, rawScreenDY: 0,
-            rotatedDX: 0, rotatedDY: -6,
+            transform: deg270, pointerSpeed: 1.0,
             displayBounds: bounds, now: 101.0
         )
         #expect(handoff.warpPoint == CGPoint(x: 1100, y: 714))
 
-        // Screen-edge slide after lease expiry (x == 0, rawScreenDX = -15 clamped by WindowServer to 0):
-        // must NOT bounce +15px inward off the left edge when moving visually UP (0, -15) at 90° CW!
-        _ = integrator.step(
-            eventLocation: CGPoint(x: 0, y: 400),
-            rawScreenDX: 0, rawScreenDY: 0,
-            rotatedDX: -1200, rotatedDY: -314,
-            displayBounds: bounds, now: 102.0
-        )
+        // Screen-edge slide after lease expiry (x == 0, rawScreenDX = -15 clamped by WindowServer to 0) at 90° CW:
+        // physical (-15, 0) -> visual UP (0, -15); must NOT bounce +15px inward off the left edge!
+        let deg90 = AxisTransform(angle: .deg90)
+        integrator.reset()
+        _ = integrator.preAnchorOnTouchdown(eventLocation: CGPoint(x: 0, y: 400), displayBounds: bounds, now: 102.0)
         let edgeSlide = integrator.step(
             eventLocation: CGPoint(x: 0, y: 400),
             rawScreenDX: -15, rawScreenDY: 0,
-            rotatedDX: 0, rotatedDY: -15,
+            transform: deg90, pointerSpeed: 1.0,
             displayBounds: bounds, now: 112.0
         )
         #expect(edgeSlide.warpPoint == CGPoint(x: 0, y: 385))
@@ -302,6 +304,138 @@ struct SpinMacCoreTests {
         #expect(decoded.suppressRotatedZoom == true)
         #expect(HIDInputDeviceKind.builtInTrackpad.matches(scope: .builtInOnly) == true)
         #expect(HIDInputDeviceKind.externalTrackpad.matches(scope: .builtInOnly) == false)
-        #expect(HIDInputDeviceKind.nonTrackpad.matches(scope: .allTrackpads) == false)
+        #expect(HIDInputDeviceKind.externalMouse.matches(scope: .allTrackpads) == false)
+        #expect(HIDInputDeviceKind.otherHID.matches(scope: .allTrackpads) == false)
+    }
+
+    @Test("Pipelined fast-swipe frames with lagging pre-warp event.location and delayed _EVGSetMouseLocation warp feedback never jitter or rubber-band")
+    func fastSwipePipelinedEventsNeverRubberBand() {
+        let bounds = [CGRect(x: 0, y: 0, width: 1329, height: 2056)]
+        let transform = AxisTransform(angle: .deg270)
+        var integrator = PointerIntegrator()
+
+        let pre = integrator.preAnchorOnTouchdown(eventLocation: CGPoint(x: 500, y: 1000), displayBounds: bounds, now: 10.0)
+        #expect(pre == CGPoint(x: 500, y: 1000))
+
+        // Simulate realistic WindowServer 120Hz pipeline where warps land on `WSHIDEventDispatchQueue` 2 frames later,
+        // injecting `(L_n - L_{n-1})` into `[0x170]/[0x178]` whenever they land!
+        var evgLocationQueue: [CGPoint] = [CGPoint(x: 500, y: 1000), CGPoint(x: 500, y: 1000)]
+        var prevEVG = CGPoint(x: 500, y: 1000)
+        var t = 10.008
+
+        for _ in 0..<10 {
+            let currentEVG = evgLocationQueue.removeFirst()
+            let injectedWarpX = currentEVG.x - prevEVG.x
+            let injectedWarpY = currentEVG.y - prevEVG.y
+            prevEVG = currentEVG
+
+            // User moves purely rightward (+35, 0) on physical trackpad -> visual UP (0, -35) at 270°
+            let out = integrator.step(
+                eventLocation: currentEVG,
+                rawScreenDX: 35.0 + injectedWarpX,
+                rawScreenDY: 0.0 + injectedWarpY,
+                transform: transform,
+                pointerSpeed: 1.0,
+                displayBounds: bounds,
+                now: t
+            )
+            evgLocationQueue.append(out.warpPoint)
+
+            // Companion `cgType == 29` frame arriving 0.1ms later with stale `currentEVG` MUST pin to `out.warpPoint`!
+            let companionPre = integrator.preAnchorOnTouchdown(
+                eventLocation: currentEVG,
+                displayBounds: bounds,
+                now: t + 0.0002
+            )
+            let pinned = integrator.currentPinnedLocation(fallback: currentEVG, now: t + 0.0002)
+            #expect(companionPre == nil)
+            #expect(pinned == out.warpPoint)
+            #expect(out.integerDeltaX == 0)
+            #expect(out.integerDeltaY == -35)
+            t += 0.008
+        }
+
+        // 10 fast frames * -35px = -350px straight UP: (500, 1000) -> (500, 650), ZERO X drift & ZERO oscillation!
+        #expect(integrator.lastWarpedPoint == CGPoint(x: 500, y: 650))
+    }
+
+    @Test("Live hardware 270° trace replay eliminates _EVGSetMouseLocation 90° spiral jitter and Shake-to-Locate reversals")
+    func liveHardwareWarpFeedbackCancellationAndMonotonicLocations() {
+        let bounds = [CGRect(x: 0, y: 0, width: 1329, height: 2056)]
+        let transform = AxisTransform(angle: .deg270)
+        var integrator = PointerIntegrator()
+
+        // Touchdown `cgType == 29` at (110, 102)
+        _ = integrator.preAnchorOnTouchdown(eventLocation: CGPoint(x: 110, y: 102), displayBounds: bounds, now: 1.0)
+        var wsCursor = CGPoint(x: 110, y: 102)
+        var prevWSCursor = wsCursor
+        var emittedLocations: [CGPoint] = []
+        var t = 1.008
+
+        // Replay pure rightward finger strokes `[(0,0), (1,0), (1,0), (1,0), (1,0), (1,0)]` through real `_EVGSetMouseLocation` math:
+        let pureFingerDeltas: [(Double, Double)] = [(0, 0), (1, 0), (1, 0), (1, 0), (1, 0), (1, 0)]
+        for (fdx, fdy) in pureFingerDeltas {
+            let warpFeedbackX = wsCursor.x - prevWSCursor.x
+            let warpFeedbackY = wsCursor.y - prevWSCursor.y
+            prevWSCursor = wsCursor
+
+            let out = integrator.step(
+                eventLocation: wsCursor,
+                rawScreenDX: fdx + warpFeedbackX,
+                rawScreenDY: fdy + warpFeedbackY,
+                transform: transform,
+                pointerSpeed: 1.0,
+                displayBounds: bounds,
+                now: t
+            )
+            emittedLocations.append(out.warpPoint)
+
+            // Companion Digitizer (`29`) & Pressure (`34`) events arrive before warp updates `wsCursor`:
+            emittedLocations.append(integrator.currentPinnedLocation(fallback: wsCursor, now: t + 0.0001))
+            emittedLocations.append(integrator.currentPinnedLocation(fallback: wsCursor, now: t + 0.0002))
+
+            if out.shouldIssueWarp {
+                wsCursor = out.warpPoint
+            }
+            t += 0.008
+        }
+
+        // Must move strictly vertically UP from (110, 102) -> (110, 97) with 0 sideways X drift (never 109, 108, 107!)
+        #expect(integrator.lastWarpedPoint == CGPoint(x: 110, y: 97))
+
+        // Verify ZERO velocity sign reversals across all interleaved cgType 5 / 29 / 34 events (`_PKGFindCursorEventObserver` safe!)
+        for i in 1..<emittedLocations.count {
+            #expect(emittedLocations[i].x == 110)
+            #expect(emittedLocations[i].y <= emittedLocations[i - 1].y)
+        }
+    }
+
+    @Test("Mid-stroke modifier-key decoupling drop cancels prior warp feedback and forces immediate re-decoupling")
+    func midStrokeModifierKeyDecouplingDropRecovery() {
+        let bounds = [CGRect(x: 0, y: 0, width: 1329, height: 2056)]
+        let transform = AxisTransform(angle: .deg270)
+        var integrator = PointerIntegrator()
+
+        _ = integrator.preAnchorOnTouchdown(eventLocation: CGPoint(x: 500, y: 800), displayBounds: bounds, now: 5.0)
+
+        // Frame 1: pure (+10, 0) -> warps (500, 800) -> (500, 790) (injects (0, -10) into `[0x178]`).
+        let f1 = integrator.step(
+            eventLocation: CGPoint(x: 500, y: 800),
+            rawScreenDX: 10, rawScreenDY: 0,
+            transform: transform, pointerSpeed: 1.0,
+            displayBounds: bounds, now: 5.008
+        )
+        #expect(f1.warpPoint == CGPoint(x: 500, y: 790))
+
+        // Modifier key (`⌘`) drops `[0x1e0] = 0` mid-stroke! Next frame (+8, 0) moves coupled cursor from (500, 790) -> (508, 790)
+        // while `[0x170]/[0x178]` carries (+8, -10). Must cancel (0, -10), move straight UP to (500, 782), and force warp!
+        let f2 = integrator.step(
+            eventLocation: CGPoint(x: 508, y: 790),
+            rawScreenDX: 8, rawScreenDY: -10,
+            transform: transform, pointerSpeed: 1.0,
+            displayBounds: bounds, now: 5.016
+        )
+        #expect(f2.warpPoint == CGPoint(x: 500, y: 782))
+        #expect(f2.shouldIssueWarp == true)
     }
 }
