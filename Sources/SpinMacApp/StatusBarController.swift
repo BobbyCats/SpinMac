@@ -178,7 +178,31 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         menu.addItem(toggleItem)
         menu.addItem(.separator())
 
-        // 2. Display Orientation Submenu
+        // 2. Target Display Submenu (when multiple displays are connected)
+        if coordinator.displays.count > 1 {
+            let activeName = coordinator.selectedDisplay.map { l10n.displayName(for: $0) } ?? l10n.t("display.builtin")
+            let targetItem = NSMenuItem(
+                title: "\(l10n.t("menu.targetDisplay")) (\(activeName))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            let targetSubmenu = NSMenu()
+            for display in coordinator.displays {
+                let item = NSMenuItem(
+                    title: l10n.displayMenuTitle(for: display),
+                    action: #selector(menuSelectTargetDisplay(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = NSNumber(value: display.id)
+                item.state = (display.id == coordinator.selectedDisplayID) ? .on : .off
+                targetSubmenu.addItem(item)
+            }
+            targetItem.submenu = targetSubmenu
+            menu.addItem(targetItem)
+        }
+
+        // 3. Display Orientation Submenu
         let displayMenuItem = NSMenuItem(title: "\(l10n.t("menu.displayAngle")) (\(coordinator.currentAngle.label))", action: nil, keyEquivalent: "")
         let displaySubmenu = NSMenu()
         for angle in SpinAngle.allCases {
@@ -283,6 +307,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     @objc private func menuQuickToggle() {
         coordinator.toggleQuickPortrait()
+    }
+
+    @objc private func menuSelectTargetDisplay(_ sender: NSMenuItem) {
+        if let num = sender.representedObject as? NSNumber {
+            coordinator.selectDisplay(CGDirectDisplayID(num.uint32Value))
+        }
     }
 
     @objc private func menuSelectDisplayAngle(_ sender: NSMenuItem) {

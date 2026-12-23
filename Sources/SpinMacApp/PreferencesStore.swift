@@ -12,6 +12,7 @@ public struct SpinMacPreferences: Codable, Equatable, Sendable {
     public var autoCheckUpdates: Bool = true
     public var skippedUpdateVersion: String? = nil
     public var lastUpdateCheckTimestamp: TimeInterval? = nil
+    public var preferredDisplayKey: String? = nil
 
     public init() {}
 
@@ -25,6 +26,7 @@ public struct SpinMacPreferences: Codable, Equatable, Sendable {
         case autoCheckUpdates
         case skippedUpdateVersion
         case lastUpdateCheckTimestamp
+        case preferredDisplayKey
         // Legacy v1 key for seamless upgrade
         case linkTrackpad
     }
@@ -46,6 +48,7 @@ public struct SpinMacPreferences: Codable, Equatable, Sendable {
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion)
         lastUpdateCheckTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckTimestamp)
+        preferredDisplayKey = try c.decodeIfPresent(String.self, forKey: .preferredDisplayKey)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -59,6 +62,7 @@ public struct SpinMacPreferences: Codable, Equatable, Sendable {
         try c.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
         try c.encodeIfPresent(skippedUpdateVersion, forKey: .skippedUpdateVersion)
         try c.encodeIfPresent(lastUpdateCheckTimestamp, forKey: .lastUpdateCheckTimestamp)
+        try c.encodeIfPresent(preferredDisplayKey, forKey: .preferredDisplayKey)
     }
 }
 

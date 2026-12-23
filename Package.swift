@@ -26,6 +26,7 @@ let package = Package(
             path: "Sources/SpinMacCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("ColorSync"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ServiceManagement"),

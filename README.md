@@ -88,7 +88,7 @@ NOTARY_PROFILE="your-notary-profile" \
 </div>
 
 ### 1. Roll Left, Roll Right, or Decouple Completely
-- **Linked Mode (Default)** — Press `⌥⇧S` (or pick `90° / 180° / 270°` in the popover) to spin your built-in display and trackpad together. Rotating an external vertical monitor leaves your laptop's built-in trackpad safely at `0°`.
+- **Linked Mode (Default)** — Press `⌥⇧S` (or pick `90° / 180° / 270°` in the popover) to spin your built-in display and trackpad together. Even when an external monitor is configured as macOS's primary display, SpinMac targets your MacBook's built-in display first out of the box, remembers your chosen display by hardware UUID across hot-plugs, and keeps the built-in trackpad bound strictly to the physical MacBook screen.
 - **Independent Mode** — Set any angle pair independently. Keep your screen horizontal at `0°` while turning a sideways external Magic Trackpad to `270°`, or mix any `0° / 90° / 180° / 270°` combination.
 - **Off Mode** — Rotate only the screen while completely suspending trackpad interception.
 
@@ -114,7 +114,7 @@ Everything that works upright continues working sideways:
 | **External Mice** | Synchronous in-band `IOHIDEvent` `SenderID` classification keeps USB/Bluetooth mice and discrete scroll wheels completely untouched |
 
 ### 4. Native Menu Bar Craft & 120fps Calibration
-- **Left-Click Popover + Right-Click Tray Menu** — Left-click opens the native Control Center popover with a live dual-body silhouette and instant `EN / 中` bilingual toggle. Right-click opens a native macOS `NSMenu` for one-click angle switching, Trackpad Mode, Language, Settings, and Quit.
+- **Left-Click Popover + Right-Click Tray Menu** — Left-click opens the native Control Center popover with a 1-click multi-display switcher, hardware-aware MacBook vs. external monitor silhouette, and instant `EN / 中` bilingual toggle. Right-click opens a native macOS `NSMenu` for target display selection, one-click angle switching, Trackpad Mode, Language, Settings, and Quit.
 - **120fps Live Calibration & Swipe-Up Auto-Calibrate** — Open **Settings → Calibration** to inspect live raw vs. mapped finger trails on a SwiftUI `Canvas`. Unsure whether your setup is `90°` or `270°`? Click **Swipe Up to Auto-Calibrate**, swipe visually upward once, and SpinMac locks in the angle automatically.
 - **Zero Background Drag & Cursor Safety Net**:
   - **0.0% Idle CPU**: At `0°` or in `Off` mode, both event taps are disabled; normal rotated input uses in-band `IOHIDEvent` `SenderID`s so `MultitouchSupport` hardware callbacks run strictly while the Calibration canvas is open.
@@ -150,9 +150,9 @@ No. SpinMac classifies every input event synchronously via its in-band `IOHIDEve
 </details>
 
 <details>
-<summary><strong>What happens when I rotate an external vertical monitor?</strong></summary>
+<summary><strong>What happens when an external monitor is connected or set as the primary display?</strong></summary>
 
-In default **Linked** mode with **Built-in Trackpad Only** scope, rotating an external display keeps your MacBook's built-in trackpad at `0°`. If you use a sideways Magic Trackpad, switch to **Independent** mode and pick any angle you like.
+SpinMac prioritizes your MacBook's built-in display by default (even if an external monitor is set as macOS Main Display) and surfaces a 1-click display switcher in the popover, right-click menu, and Settings. In default **Linked** mode with **Built-in Trackpad Only** scope, your MacBook's built-in trackpad always follows the physical built-in screen — rotating an external monitor leaves a flat MacBook trackpad at `0°`, and inspecting an external monitor never interrupts an already-rotated MacBook trackpad.
 </details>
 
 <details>

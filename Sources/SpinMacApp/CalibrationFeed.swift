@@ -177,7 +177,16 @@ public final class CalibrationFeed {
         coordinator.trackpadConfig.invertXOverride = false
         coordinator.trackpadConfig.invertYOverride = false
 
-        if angle == coordinator.currentAngle && coordinator.isSelectedDisplayBuiltIn {
+        let linkedAngleIfEnabled = DisplayTopology.resolveEffectiveTrackpadAngle(
+            displays: coordinator.displays,
+            selectedDisplay: coordinator.selectedDisplay,
+            fallbackDisplayAngle: coordinator.currentAngle,
+            mode: .linked,
+            independentAngle: angle,
+            scope: coordinator.trackpadConfig.scope
+        )
+
+        if angle == linkedAngleIfEnabled {
             coordinator.trackpadMode = .linked
         } else {
             coordinator.trackpadMode = .independent

@@ -3,6 +3,7 @@
 "display.builtin" = "内建显示屏";
 "display.external" = "外接显示器 %@";
 "display.main" = "主显示器";
+"display.mainBadge" = "主屏幕";
 
 /* Angles */
 "angle.0.short" = "横屏";
@@ -35,9 +36,12 @@
 "popover.pose.padOff" = "屏幕 %@ · 触控板关闭";
 "popover.section.display" = "屏幕方向";
 "popover.section.trackpad" = "触控板方向";
+"popover.display.multiCount" = "共 %d 台";
+"popover.display.switchHelp" = "切换 SpinMac 控制的目标显示器";
 "popover.trackpad.syncRow" = "触控板模式";
 "popover.trackpad.independentAngle" = "触控板独立角度";
-"popover.trackpad.externalNotice" = "旋转外接屏时，内建触控板默认保持 0°";
+"popover.trackpad.linkedToBuiltIn" = "内建触控板始终跟随内建显示屏（%@）";
+"popover.trackpad.externalNotice" = "外接屏模式下，内建触控板保持 0°";
 "popover.permission.grant" = "去授权";
 "popover.permission.help" = "需要「辅助功能」与「输入监控」权限以同步旋转触控板与多指手势";
 "popover.safety.rollback" = "10 秒防翻车回滚";
@@ -49,6 +53,7 @@
 
 /* Tray Context Menu (Right-Click) */
 "menu.quickToggle" = "一键翻转（%@ ↔ %@）";
+"menu.targetDisplay" = "目标显示器";
 "menu.displayAngle" = "屏幕方向";
 "menu.trackpadMode" = "触控板模式";
 "menu.trackpadAngle" = "触控板独立角度";
@@ -82,6 +87,7 @@
 
 /* General Settings */
 "settings.general.quickToggle" = "一键翻转";
+"settings.general.targetDisplay" = "目标显示器";
 "settings.general.preferredAngle" = "常用竖屏角度";
 "settings.general.shortcutDisplay" = "屏幕翻转快捷键";
 "settings.general.shortcutTrackpad" = "触控板模式切换";

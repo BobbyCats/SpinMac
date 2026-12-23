@@ -85,27 +85,65 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
 
 /// Pure display descriptor emitted by DisplayEngine (presentation names are localized in SpinMacApp).
 public struct DisplayDescriptor: Identifiable, Equatable, Sendable {
+    public static let builtInPersistentKey = "builtin"
+
     public let id: CGDirectDisplayID
+    /// Stable hardware identifier (`"builtin"` for MacBook panel, hardware UUID / EDID tuple for external monitors).
+    public let persistentKey: String
     public let rawName: String?
     public let isBuiltIn: Bool
+    public let isMain: Bool
     public let canChangeOrientation: Bool
-    public let currentAngle: SpinAngle
+    public var currentAngle: SpinAngle
     public let bounds: CGRect
 
     public init(
         id: CGDirectDisplayID,
+        persistentKey: String? = nil,
         rawName: String?,
         isBuiltIn: Bool,
+        isMain: Bool = false,
         canChangeOrientation: Bool,
         currentAngle: SpinAngle,
         bounds: CGRect
     ) {
         self.id = id
+        self.persistentKey = persistentKey ?? (isBuiltIn ? Self.builtInPersistentKey : "ext-\(id)")
         self.rawName = rawName
         self.isBuiltIn = isBuiltIn
+        self.isMain = isMain
         self.canChangeOrientation = canChangeOrientation
         self.currentAngle = currentAngle
         self.bounds = bounds
+    }
+}
+
+/// Binds a 10-second safety rollback transaction to a specific physical display so switching the
+/// inspected target display mid-countdown never reverts or recenters onto the wrong monitor.
+public struct PendingRevertState: Equatable, Sendable {
+    public let displayID: CGDirectDisplayID
+    public let persistentKey: String
+    public let previousAngle: SpinAngle
+    public let newAngle: SpinAngle
+
+    public init(
+        displayID: CGDirectDisplayID,
+        persistentKey: String,
+        previousAngle: SpinAngle,
+        newAngle: SpinAngle
+    ) {
+        self.displayID = displayID
+        self.persistentKey = persistentKey
+        self.previousAngle = previousAngle
+        self.newAngle = newAngle
+    }
+
+    /// Resolves the live runtime `CGDirectDisplayID` if the target display is still online.
+    public func resolvedOnlineDisplayID(in displays: [DisplayDescriptor]) -> CGDirectDisplayID? {
+        if displays.contains(where: { $0.id == displayID }) {
+            return displayID
+        }
+        return displays.first(where: { $0.persistentKey == persistentKey })?.id
     }
 }
 
@@ -167,7 +205,8 @@ public struct TrackpadConfig: Codable, Equatable, Sendable {
         isSelectedDisplayBuiltIn: Bool,
         mode: TrackpadMode,
         independentAngle: SpinAngle,
-        scope: TrackpadScope
+        scope: TrackpadScope,
+        builtInDisplayAngle: SpinAngle? = nil
     ) -> SpinAngle {
         switch mode {
         case .off:
@@ -175,9 +214,14 @@ public struct TrackpadConfig: Codable, Equatable, Sendable {
         case .independent:
             return independentAngle
         case .linked:
-            // Invariant: rotating an external display never accidentally rotates the built-in trackpad.
-            if !isSelectedDisplayBuiltIn && scope == .builtInOnly {
-                return .deg0
+            // Physical chassis invariant: built-in trackpad always follows the physical built-in screen
+            // (never rotating when an external monitor rotates, and never resetting to 0° merely because
+            // the user inspects an external monitor while the MacBook screen is rotated).
+            if scope == .builtInOnly {
+                if let builtInDisplayAngle {
+                    return builtInDisplayAngle
+                }
+                return isSelectedDisplayBuiltIn ? displayAngle : .deg0
             }
             return displayAngle
         }

@@ -15,10 +15,22 @@ struct MenuBarPopoverView: View {
         VStack(spacing: 11) {
             headerBar(l10n: l10n)
 
+            if coordinator.displays.count > 1 {
+                TargetDisplaySwitcher(
+                    displays: coordinator.displays,
+                    selectedDisplayID: coordinator.selectedDisplayID,
+                    l10n: l10n
+                ) { id in
+                    coordinator.selectDisplay(id)
+                }
+            }
+
             MacBookPoseView(
                 displayAngle: coordinator.currentAngle,
                 effectiveTrackpadAngle: coordinator.effectiveTrackpadAngle,
                 trackpadMode: coordinator.trackpadMode,
+                isBuiltInDisplay: coordinator.isSelectedDisplayBuiltIn,
+                trackpadScope: coordinator.trackpadConfig.scope,
                 l10n: l10n,
                 onTapToggle: { coordinator.toggleQuickPortrait() }
             )
@@ -69,26 +81,8 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .fixedSize(horizontal: true, vertical: false)
 
-            if coordinator.displays.count > 1 {
-                Menu {
-                    ForEach(coordinator.displays) { display in
-                        Button {
-                            coordinator.selectDisplay(display.id)
-                        } label: {
-                            HStack {
-                                Text(l10n.displayName(for: display))
-                                if display.id == coordinator.selectedDisplayID {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    displayPill(l10n: l10n, showChevron: true)
-                }
-                .menuStyle(.borderlessButton)
-            } else {
-                displayPill(l10n: l10n, showChevron: false)
+            if coordinator.displays.count <= 1 {
+                displayPill(l10n: l10n)
             }
 
             Spacer(minLength: 4)
@@ -111,21 +105,15 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func displayPill(l10n: L10n, showChevron: Bool) -> some View {
-        HStack(spacing: 3) {
-            Text(coordinator.selectedDisplay.map { l10n.displayName(for: $0) } ?? l10n.t("display.builtin"))
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if showChevron {
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-        }
-        .font(.system(size: 10.5, weight: .medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2.5)
-        .background(Color.primary.opacity(0.055), in: Capsule())
+    private func displayPill(l10n: L10n) -> some View {
+        Text(coordinator.selectedDisplay.map { l10n.displayName(for: $0) } ?? l10n.t("display.builtin"))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(Color.primary.opacity(0.055), in: Capsule())
     }
 
     private func sectionCaption(title: String, trailing: String, tint: Color) -> some View {
@@ -243,9 +231,13 @@ struct MenuBarPopoverView: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 10))
                             .padding(.top, 1)
-                        Text(l10n.t("popover.trackpad.externalNotice"))
-                            .font(.system(size: 10.5))
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(
+                            coordinator.builtInDisplay.map {
+                                l10n.t("popover.trackpad.linkedToBuiltIn", $0.currentAngle.label)
+                            } ?? l10n.t("popover.trackpad.externalNotice")
+                        )
+                        .font(.system(size: 10.5))
+                        .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
                     .foregroundStyle(.secondary)
@@ -352,11 +344,13 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 10.5, weight: .medium))
                 }
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(Color.primary.opacity(0.055), in: Capsule())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help(l10n.t("popover.footer.languageHelp"))
 

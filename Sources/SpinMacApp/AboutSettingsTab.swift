@@ -283,10 +283,17 @@ struct AboutSettingsTab: View {
         #endif
 
         // Strictly sanitized hardware/version summary — zero username, path, or serial info.
+        let topologySummary = coordinator.displays.enumerated().map { idx, d in
+            let kind = d.isBuiltIn ? "builtin" : "ext\(idx)"
+            let mainFlag = d.isMain ? "[main]" : ""
+            let selFlag = (d.id == coordinator.selectedDisplayID) ? "*" : ""
+            return "\(selFlag)\(kind)\(mainFlag):\(d.currentAngle.label)"
+        }.joined(separator: ", ")
+
         let summary = """
         SpinMac: v\(coordinator.currentAppVersion.description) (\(coordinator.currentAppBuild)) [\(arch)]
         macOS: \(osVersion)
-        Displays: \(coordinator.displays.count) (active angle: \(coordinator.currentAngle.label), built-in: \(coordinator.isSelectedDisplayBuiltIn))
+        Displays: \(coordinator.displays.count) (\(topologySummary.isEmpty ? coordinator.currentAngle.label : topologySummary))
         Trackpad: mode=\(coordinator.trackpadMode.rawValue), angle=\(coordinator.effectiveTrackpadAngle.label), scope=\(coordinator.trackpadConfig.scope.rawValue)
         Permissions: accessibility=\(coordinator.permissions.accessibility), inputMonitoring=\(coordinator.permissions.inputMonitoring)
         """

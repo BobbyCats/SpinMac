@@ -135,6 +135,12 @@ public struct L10n {
         return t("display.external", String(descriptor.id))
     }
 
+    public func displayMenuTitle(for descriptor: DisplayDescriptor) -> String {
+        let base = displayName(for: descriptor)
+        let mainTag = (!descriptor.isBuiltIn && descriptor.isMain) ? " · \(t("display.mainBadge"))" : ""
+        return "\(base)\(mainTag) (\(descriptor.currentAngle.label))"
+    }
+
     public func message(for error: SpinMacError) -> String {
         switch error {
         case .displayRotationUnsupported:

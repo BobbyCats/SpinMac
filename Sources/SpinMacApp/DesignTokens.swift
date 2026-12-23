@@ -93,6 +93,155 @@ struct AngleSegmentedControl: View {
     }
 }
 
+/// Restrained Apple Control Center multi-display target switcher:
+/// - 2 displays: direct 1-click split pill showing both displays' icons, names, and live rotation angles at a glance.
+/// - 3+ displays: full-width selector card opening a native menu with every connected display and main-display badge.
+struct TargetDisplaySwitcher: View {
+    let displays: [DisplayDescriptor]
+    let selectedDisplayID: CGDirectDisplayID
+    let l10n: L10n
+    let onSelect: (CGDirectDisplayID) -> Void
+
+    @Namespace private var displayNS
+    @State private var hoveredID: CGDirectDisplayID?
+
+    var body: some View {
+        if displays.count == 2 {
+            twoDisplaySegmentedBar
+        } else if displays.count > 2 {
+            multiDisplayMenuBar
+        }
+    }
+
+    private var twoDisplaySegmentedBar: some View {
+        HStack(spacing: 4) {
+            ForEach(displays) { display in
+                let isSelected = display.id == selectedDisplayID
+                let isHovered = hoveredID == display.id && !isSelected
+                let isRotated = display.currentAngle != .deg0
+
+                Button {
+                    onSelect(display.id)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+                        Text(l10n.displayName(for: display))
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 2)
+
+                        Text(display.currentAngle.label)
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                isRotated ? Color.accentColor
+                                    : (isSelected ? Color.secondary : Color.secondary.opacity(0.65))
+                            )
+                    }
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(Color.primary.opacity(0.095))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                        .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                                )
+                                .matchedGeometryEffect(id: "target-display-pill", in: displayNS)
+                        } else if isHovered {
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(Color.primary.opacity(0.045))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    hoveredID = hovering ? display.id : (hoveredID == display.id ? nil : hoveredID)
+                }
+                .help(l10n.displayMenuTitle(for: display))
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.065), lineWidth: 0.5)
+        )
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: selectedDisplayID)
+    }
+
+    private var multiDisplayMenuBar: some View {
+        let active = displays.first(where: { $0.id == selectedDisplayID }) ?? displays.first
+        return Menu {
+            ForEach(displays) { display in
+                Button {
+                    onSelect(display.id)
+                } label: {
+                    HStack {
+                        Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
+                        Text(l10n.displayMenuTitle(for: display))
+                        if display.id == selectedDisplayID {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: (active?.isBuiltIn ?? true) ? "laptopcomputer" : "display")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text(active.map { l10n.displayName(for: $0) } ?? l10n.t("display.builtin"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let active, !active.isBuiltIn && active.isMain {
+                    Text(l10n.t("display.mainBadge"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Text(l10n.t("popover.display.multiCount", displays.count))
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .help(l10n.t("popover.display.switchHelp"))
+    }
+}
+
 /// Subtle macOS hover footer/toolbar button style.
 struct SubtleHoverButtonStyle: ButtonStyle {
     @State private var isHovering = false

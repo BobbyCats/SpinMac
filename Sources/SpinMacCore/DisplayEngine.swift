@@ -1,4 +1,5 @@
 import AppKit
+import ColorSync
 import CoreGraphics
 import Foundation
 import ObjectiveC
@@ -56,46 +57,85 @@ public final class DisplayEngine: @unchecked Sendable {
         return (mgr.value(forKey: "displays") as? [NSObject]) ?? []
     }
 
+    public static func persistentHardwareKey(
+        for displayID: CGDirectDisplayID,
+        isBuiltIn: Bool,
+        mpUUID: UUID? = nil
+    ) -> String {
+        if isBuiltIn {
+            return DisplayDescriptor.builtInPersistentKey
+        }
+        if let mpUUID {
+            return mpUUID.uuidString
+        }
+        if let cfUUID = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue(),
+           let uuidStr = CFUUIDCreateString(nil, cfUUID) as String?,
+           !uuidStr.isEmpty {
+            return uuidStr
+        }
+        let vendor = CGDisplayVendorNumber(displayID)
+        let model = CGDisplayModelNumber(displayID)
+        let serial = CGDisplaySerialNumber(displayID)
+        let unit = CGDisplayUnitNumber(displayID)
+        return "ext-\(vendor)-\(model)-\(serial)-\(unit)"
+    }
+
     public func listDisplays() -> [DisplayDescriptor] {
         let mpDisplays = fetchMPDisplays()
         if !mpDisplays.isEmpty {
-            return mpDisplays.compactMap { mp -> DisplayDescriptor? in
+            let descriptors = mpDisplays.compactMap { mp -> DisplayDescriptor? in
                 guard let rawID = mp.value(forKey: "displayID") as? Int32 else { return nil }
                 let id = CGDirectDisplayID(bitPattern: rawID)
                 let isBuiltIn = (mp.value(forKey: "isBuiltIn") as? Bool) ?? (CGDisplayIsBuiltin(id) != 0)
+                let isMain = CGDisplayIsMain(id) != 0
                 let canRotate = (mp.value(forKey: "canChangeOrientation") as? Bool) ?? false
+                let mpUUID = mp.value(forKey: "uuid") as? UUID
                 let rawName = (mp.value(forKey: "displayName") as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let deg = CGDisplayRotation(id)
                 let bounds = CGDisplayBounds(id)
                 return DisplayDescriptor(
                     id: id,
+                    persistentKey: Self.persistentHardwareKey(for: id, isBuiltIn: isBuiltIn, mpUUID: mpUUID),
                     rawName: (rawName?.isEmpty == false) ? rawName : nil,
                     isBuiltIn: isBuiltIn,
+                    isMain: isMain,
                     canChangeOrientation: canRotate,
                     currentAngle: SpinAngle.from(degrees: deg),
                     bounds: bounds
                 )
             }
-            .sorted { lhs, rhs in
-                if lhs.isBuiltIn != rhs.isBuiltIn { return lhs.isBuiltIn }
-                return lhs.id < rhs.id
+            if !descriptors.isEmpty {
+                return DisplayTopology.sortDisplays(descriptors)
             }
         }
 
-        // Fallback if MonitorPanel is unavailable
-        let mainID = CGMainDisplayID()
-        let isBuiltIn = CGDisplayIsBuiltin(mainID) != 0
-        return [
-            DisplayDescriptor(
-                id: mainID,
+        // Full multi-display CoreGraphics fallback if MonitorPanel is unavailable
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        let activeIDs: [CGDirectDisplayID]
+        if count > 0 {
+            var ids = Array<CGDirectDisplayID>(repeating: 0, count: Int(count))
+            CGGetActiveDisplayList(count, &ids, &count)
+            activeIDs = Array(ids.prefix(Int(count)))
+        } else {
+            activeIDs = [CGMainDisplayID()]
+        }
+
+        let fallbackDescriptors = activeIDs.map { id in
+            let isBuiltIn = CGDisplayIsBuiltin(id) != 0
+            return DisplayDescriptor(
+                id: id,
+                persistentKey: Self.persistentHardwareKey(for: id, isBuiltIn: isBuiltIn),
                 rawName: nil,
                 isBuiltIn: isBuiltIn,
+                isMain: CGDisplayIsMain(id) != 0,
                 canChangeOrientation: false,
-                currentAngle: SpinAngle.from(degrees: CGDisplayRotation(mainID)),
-                bounds: CGDisplayBounds(mainID)
+                currentAngle: SpinAngle.from(degrees: CGDisplayRotation(id)),
+                bounds: CGDisplayBounds(id)
             )
-        ]
+        }
+        return DisplayTopology.sortDisplays(fallbackDescriptors)
     }
 
     public func currentOrientation(displayID: CGDirectDisplayID) -> SpinAngle {

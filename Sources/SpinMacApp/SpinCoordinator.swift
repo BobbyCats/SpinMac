@@ -20,14 +20,15 @@ public enum UpdateUIState: Equatable, Sendable {
 public final class SpinCoordinator {
     // MARK: - Single Source of Truth
     public private(set) var displays: [DisplayDescriptor] = []
-    public var selectedDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    public private(set) var selectedDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    public private(set) var preferredDisplayKey: String?
     public private(set) var currentAngle: SpinAngle = .deg0
     public private(set) var permissions: PermissionStatus = PermissionsManager.currentStatus()
     public private(set) var statusError: SpinMacError?
     public private(set) var displayShortcutLabel: String = "⌥⇧S"
 
     // MARK: - Software Update State (Zero-Polling, 0.0% Idle CPU)
-    public private(set) var updateState: UpdateUIState = .idle
+    public internal(set) var updateState: UpdateUIState = .idle
     public var isUpdateSheetPresented: Bool = false
 
     // MARK: - Persisted Preferences
@@ -73,8 +74,8 @@ public final class SpinCoordinator {
         didSet { applyLaunchAtLogin() }
     }
 
-    // MARK: - Revert HUD State
-    public private(set) var pendingRevertPreviousAngle: SpinAngle?
+    // MARK: - Revert HUD State (Bound to Target Physical Display)
+    public private(set) var pendingRevert: PendingRevertState?
     public private(set) var pendingRevertCountdown: Int = 10
 
     // MARK: - Calibration Feed (isolated from Popover/General/Trackpad views)
@@ -83,12 +84,12 @@ public final class SpinCoordinator {
     // MARK: - Engines
     private let displayEngine = DisplayEngine()
     private let trackpadEngine = TrackpadEngine()
-    private let updateChecker = UpdateChecker()
-    private let updateDownloader = UpdateDownloader()
-    private var lastUpdateCheckTimestamp: TimeInterval?
-    private var updateCheckTask: Task<Void, Never>?
-    private var updateDownloadTask: Task<Void, Never>?
-    private static let autoCheckIntervalSeconds: TimeInterval = 24 * 60 * 60
+    let updateChecker = UpdateChecker()
+    let updateDownloader = UpdateDownloader()
+    var lastUpdateCheckTimestamp: TimeInterval?
+    var updateCheckTask: Task<Void, Never>?
+    var updateDownloadTask: Task<Void, Never>?
+    static let autoCheckIntervalSeconds: TimeInterval = 24 * 60 * 60
     private var revertTimer: Timer?
     private var permissionPollTimer: Timer?
     private var pendingRefreshTask: Task<Void, Never>?
@@ -155,6 +156,7 @@ public final class SpinCoordinator {
         self.autoCheckUpdates = loaded.autoCheckUpdates
         self.skippedUpdateVersion = loaded.skippedUpdateVersion
         self.lastUpdateCheckTimestamp = loaded.lastUpdateCheckTimestamp
+        self.preferredDisplayKey = loaded.preferredDisplayKey
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
 
         calibrationFeed.attach(to: self)
@@ -169,7 +171,12 @@ public final class SpinCoordinator {
     // MARK: - Derived State
 
     public var selectedDisplay: DisplayDescriptor? {
-        displays.first(where: { $0.id == selectedDisplayID }) ?? displays.first
+        displays.first(where: { $0.id == selectedDisplayID })
+            ?? DisplayTopology.resolveTargetDisplay(in: displays, preferredKey: preferredDisplayKey)
+    }
+
+    public var builtInDisplay: DisplayDescriptor? {
+        displays.first(where: \.isBuiltIn)
     }
 
     public var isSelectedDisplayBuiltIn: Bool {
@@ -177,18 +184,25 @@ public final class SpinCoordinator {
     }
 
     public var effectiveTrackpadAngle: SpinAngle {
-        TrackpadConfig.resolveEffectiveAngle(
-            displayAngle: currentAngle,
-            isSelectedDisplayBuiltIn: isSelectedDisplayBuiltIn,
+        DisplayTopology.resolveEffectiveTrackpadAngle(
+            displays: displays,
+            selectedDisplay: selectedDisplay,
+            fallbackDisplayAngle: currentAngle,
             mode: trackpadMode,
             independentAngle: independentTrackpadAngle,
             scope: trackpadConfig.scope
         )
     }
 
-    /// True if either the display or the trackpad is actively rotated/transformed.
+    /// True if ANY connected display or the trackpad is actively rotated/transformed.
     public var isAnyRotationActive: Bool {
-        currentAngle != .deg0 || (trackpadMode != .off && (effectiveTrackpadAngle != .deg0 || trackpadConfig.hasAxisOverrides))
+        DisplayTopology.isAnyRotationActive(
+            displays: displays,
+            fallbackDisplayAngle: currentAngle,
+            trackpadMode: trackpadMode,
+            effectiveTrackpadAngle: effectiveTrackpadAngle,
+            hasAxisOverrides: trackpadConfig.hasAxisOverrides
+        )
     }
 
     public var needsTrackpadPermissions: Bool {
@@ -200,20 +214,31 @@ public final class SpinCoordinator {
     public func refreshDisplays() {
         let list = displayEngine.listDisplays()
         displays = list
-        if !list.contains(where: { $0.id == selectedDisplayID }), let first = list.first {
-            selectedDisplayID = first.id
+
+        if let resolved = DisplayTopology.resolveTargetDisplay(in: list, preferredKey: preferredDisplayKey) {
+            selectedDisplayID = resolved.id
+            currentAngle = resolved.currentAngle
         }
-        if let active = selectedDisplay {
-            currentAngle = active.currentAngle
+
+        if let pending = pendingRevert {
+            if let onlineID = pending.resolvedOnlineDisplayID(in: list) {
+                revertHUD?.recenterIfVisible(for: onlineID)
+            } else {
+                cancelRevertHUD()
+            }
         }
+
         syncTrackpadEngine()
-        revertHUD?.recenterIfVisible(for: selectedDisplayID)
     }
 
     public func selectDisplay(_ id: CGDirectDisplayID) {
-        selectedDisplayID = id
-        if let active = selectedDisplay {
-            currentAngle = active.currentAngle
+        guard let target = displays.first(where: { $0.id == id }) else { return }
+        selectedDisplayID = target.id
+        currentAngle = target.currentAngle
+        statusError = nil
+        if preferredDisplayKey != target.persistentKey {
+            preferredDisplayKey = target.persistentKey
+            savePreferences()
         }
         syncTrackpadEngine()
     }
@@ -231,13 +256,27 @@ public final class SpinCoordinator {
         }
     }
 
-    public func applyDisplayRotation(to target: SpinAngle, allowSafetyHUD: Bool = true) {
-        cancelRevertHUD()
+    public func applyDisplayRotation(
+        to target: SpinAngle,
+        on explicitDisplayID: CGDirectDisplayID? = nil,
+        allowSafetyHUD: Bool = true
+    ) {
+        let targetDescriptor: DisplayDescriptor?
+        if let explicitDisplayID {
+            targetDescriptor = displays.first(where: { $0.id == explicitDisplayID })
+        } else {
+            targetDescriptor = selectedDisplay
+        }
 
-        let previous = currentAngle
+        let targetDisplayID = targetDescriptor?.id ?? CGMainDisplayID()
+        let previous = targetDescriptor?.currentAngle
+            ?? (targetDisplayID == selectedDisplayID
+                ? currentAngle
+                : displayEngine.currentOrientation(displayID: targetDisplayID))
+
+        cancelRevertHUD()
         guard target != previous else { return }
 
-        let targetDisplayID = selectedDisplay?.id ?? CGMainDisplayID()
         let ok = displayEngine.setOrientation(target, for: targetDisplayID)
         if !ok {
             statusError = .displayRotationUnsupported
@@ -245,12 +284,27 @@ public final class SpinCoordinator {
         }
 
         statusError = nil
-        currentAngle = target
+        displays = DisplayTopology.applyingOptimisticAngle(target, for: targetDisplayID, in: displays)
+        if targetDisplayID == selectedDisplay?.id || explicitDisplayID == nil {
+            currentAngle = target
+        }
         scheduleDisplayRefresh()
         syncTrackpadEngine()
 
         if allowSafetyHUD && safetyRollbackEnabled && target != .deg0 {
-            startRevertHUD(previousAngle: previous, newAngle: target, displayID: targetDisplayID)
+            let key = targetDescriptor?.persistentKey
+                ?? DisplayEngine.persistentHardwareKey(
+                    for: targetDisplayID,
+                    isBuiltIn: CGDisplayIsBuiltin(targetDisplayID) != 0
+                )
+            startRevertHUD(
+                PendingRevertState(
+                    displayID: targetDisplayID,
+                    persistentKey: key,
+                    previousAngle: previous,
+                    newAngle: target
+                )
+            )
         }
     }
 
@@ -266,9 +320,10 @@ public final class SpinCoordinator {
     }
 
     public func revertPendingRotation() {
-        guard let previous = pendingRevertPreviousAngle else { return }
+        guard let pending = pendingRevert else { return }
+        let resolvedID = pending.resolvedOnlineDisplayID(in: displays) ?? pending.displayID
         cancelRevertHUD()
-        applyDisplayRotation(to: previous, allowSafetyHUD: false)
+        applyDisplayRotation(to: pending.previousAngle, on: resolvedID, allowSafetyHUD: false)
     }
 
     public func refreshPermissions() {
@@ -314,173 +369,6 @@ public final class SpinCoordinator {
         displayEngine.stopObservingReconfiguration()
         trackpadEngine.stop()
         multitouchMonitor.stopAll()
-    }
-
-    // MARK: - Software Updates
-
-    public func checkForUpdates(manual: Bool) {
-        switch updateState {
-        case .downloading:
-            if manual { isUpdateSheetPresented = true }
-            return
-        case .readyToInstall:
-            if manual { isUpdateSheetPresented = true }
-            return
-        default:
-            break
-        }
-
-        updateCheckTask?.cancel()
-        if manual {
-            updateState = .checking
-        }
-
-        let current = currentAppVersion
-        let checker = updateChecker
-        updateCheckTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let outcome = try await checker.check(currentVersion: current)
-                guard !Task.isCancelled else { return }
-                self.lastUpdateCheckTimestamp = Date().timeIntervalSince1970
-                self.savePreferences()
-
-                switch outcome {
-                case .updateAvailable(let manifest, let source):
-                    if manual, self.skippedUpdateVersion == manifest.version {
-                        self.skippedUpdateVersion = nil
-                    }
-                    self.updateState = .available(manifest: manifest, source: source)
-                    if manual {
-                        self.isUpdateSheetPresented = true
-                    }
-                case .upToDate:
-                    self.updateState = .upToDate(checkedAt: Date())
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                if manual {
-                    self.updateState = .failed(
-                        message: self.localizedUpdateError(error),
-                        manifest: nil,
-                        source: nil
-                    )
-                }
-            }
-        }
-    }
-
-    public func downloadAvailableUpdate() {
-        guard let manifest = detectedUpdateManifest else { return }
-        let source = detectedUpdateSource ?? .githubRaw
-        let initialChannel: DownloadChannel = (source == .chinaMirror || source == .jsDelivr) ? .mirror : .github
-
-        updateDownloadTask?.cancel()
-        updateState = .downloading(
-            manifest: manifest,
-            source: source,
-            progress: DownloadProgressSnapshot(
-                channel: initialChannel,
-                fractionCompleted: 0,
-                bytesReceived: 0,
-                totalBytes: manifest.sizeBytes ?? 0
-            )
-        )
-
-        let downloader = updateDownloader
-        updateDownloadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let dmgURL = try await downloader.downloadVerifiedDMG(
-                    for: manifest,
-                    winningSource: source,
-                    onProgress: { [weak self] snapshot in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if case .downloading = self.updateState {
-                                self.updateState = .downloading(
-                                    manifest: manifest,
-                                    source: source,
-                                    progress: snapshot
-                                )
-                            }
-                        }
-                    }
-                )
-                guard !Task.isCancelled else { return }
-                self.updateState = .readyToInstall(manifest: manifest, source: source, dmgURL: dmgURL)
-                NSWorkspace.shared.open(dmgURL)
-            } catch UpdateEngineError.cancelled {
-                self.updateState = .available(manifest: manifest, source: source)
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.updateState = .failed(
-                    message: self.localizedUpdateError(error),
-                    manifest: manifest,
-                    source: source
-                )
-            }
-        }
-    }
-
-    public func cancelUpdateDownload() {
-        let manifest = detectedUpdateManifest
-        let source = detectedUpdateSource ?? .githubRaw
-        updateDownloadTask?.cancel()
-        updateDownloadTask = nil
-        let downloader = updateDownloader
-        Task { await downloader.cancel() }
-        if let manifest {
-            updateState = .available(manifest: manifest, source: source)
-        } else {
-            updateState = .idle
-        }
-    }
-
-    public func openDownloadedDMG(_ url: URL) {
-        NSWorkspace.shared.open(url)
-    }
-
-    public func openReleasePage() {
-        let url = detectedUpdateManifest?.releaseUrl
-            ?? URL(string: "https://github.com/BobbyCats/SpinMac/releases/latest")!
-        NSWorkspace.shared.open(url)
-    }
-
-    public func skipAvailableUpdate() {
-        if let manifest = detectedUpdateManifest {
-            skippedUpdateVersion = manifest.version
-        }
-        isUpdateSheetPresented = false
-    }
-
-    private func scheduleBackgroundUpdateCheckIfNeeded(delaySeconds: Double) {
-        guard autoCheckUpdates else { return }
-        if detectedUpdateManifest != nil { return }
-        let now = Date().timeIntervalSince1970
-        if let last = lastUpdateCheckTimestamp, now - last < Self.autoCheckIntervalSeconds {
-            return
-        }
-        updateCheckTask?.cancel()
-        updateCheckTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delaySeconds))
-            guard !Task.isCancelled, let self, self.autoCheckUpdates else { return }
-            self.checkForUpdates(manual: false)
-        }
-    }
-
-    private func localizedUpdateError(_ error: Error) -> String {
-        if let engineError = error as? UpdateEngineError {
-            switch engineError {
-            case .checksumMismatch:
-                return l10n.t("update.error.checksum")
-            case .allSourcesFailed, .invalidManifest, .untrustedURL, .httpStatus:
-                return l10n.t("update.error.allSources")
-            case .cancelled:
-                return ""
-            }
-        }
-        return l10n.t("update.error.generic", error.localizedDescription)
     }
 
     // MARK: - Private
@@ -564,13 +452,13 @@ public final class SpinCoordinator {
         permissionPollTimer = nil
     }
 
-    private func startRevertHUD(previousAngle: SpinAngle, newAngle: SpinAngle, displayID: CGDirectDisplayID) {
-        pendingRevertPreviousAngle = previousAngle
+    private func startRevertHUD(_ state: PendingRevertState) {
+        pendingRevert = state
         pendingRevertCountdown = 10
 
         let hud = RevertHUDPanelController(
-            newAngle: newAngle,
-            displayID: displayID,
+            newAngle: state.newAngle,
+            displayID: state.displayID,
             coordinator: self,
             onConfirm: { [weak self] in self?.confirmPendingRotation() },
             onRevert: { [weak self] in self?.revertPendingRotation() }
@@ -594,7 +482,7 @@ public final class SpinCoordinator {
     private func cancelRevertHUD() {
         revertTimer?.invalidate()
         revertTimer = nil
-        pendingRevertPreviousAngle = nil
+        pendingRevert = nil
         revertHUD?.close()
         revertHUD = nil
     }
@@ -614,7 +502,7 @@ public final class SpinCoordinator {
         }
     }
 
-    private func savePreferences() {
+    func savePreferences() {
         var prefs = SpinMacPreferences()
         prefs.preferredVerticalAngle = preferredVerticalAngle
         prefs.trackpadMode = trackpadMode
@@ -625,6 +513,7 @@ public final class SpinCoordinator {
         prefs.autoCheckUpdates = autoCheckUpdates
         prefs.skippedUpdateVersion = skippedUpdateVersion
         prefs.lastUpdateCheckTimestamp = lastUpdateCheckTimestamp
+        prefs.preferredDisplayKey = preferredDisplayKey
         PreferencesStore.save(prefs)
     }
 }

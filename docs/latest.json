@@ -1,21 +1,21 @@
 {
-  "version": "0.2.8",
-  "build": 10,
-  "pubDate": "2026-12-16T05:22:08Z",
+  "version": "0.2.9",
+  "build": 11,
+  "pubDate": "2026-12-23T10:30:00Z",
   "minMacOS": "14.0",
-  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.8",
-  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.8/SpinMac-0.2.8-universal.dmg",
-  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.8-universal.dmg",
-  "sha256": "0505b178a5059a4cdc2b5fa01df07797d646d0e4004a6d7ba24e59a0e87808c5",
-  "sizeBytes": 2514957,
+  "releaseUrl": "https://github.com/BobbyCats/SpinMac/releases/tag/v0.2.9",
+  "dmgUrl": "https://github.com/BobbyCats/SpinMac/releases/download/v0.2.9/SpinMac-0.2.9-universal.dmg",
+  "mirrorDmgUrl": "https://jclab.work/downloads/spinmac/SpinMac-0.2.9-universal.dmg",
+  "sha256": "518497868a1b2ec1cae499733d2516f787ae796717a23595055b7a1c1d817f89",
+  "sizeBytes": 2468333,
   "notes_en": [
-    "Eliminated rotated trackpad harmonic jitter by canceling SkyLight _EVGSetMouseLocation warp-delta feedback before axis rotation",
-    "Fixed unintentional macOS Shake-to-Locate cursor enlargement by pinning rotated coordinates across all companion Digitizer & Force Touch Pressure events (CGEventType 28–38)",
-    "Isolated external-mouse detection from non-mouse HID sensors (ALS, keyboard, force sensors) and hardened mid-stroke modifier-key decoupling recovery"
+    "Multi-display topology & target selection: prioritizes MacBook Built-in Display on first launch even when an external monitor is configured as macOS Main Display, with hardware-UUID target persistence across hot-plugs and clamshell transitions",
+    "Physical chassis trackpad linkage & display-bound rollback: keeps the built-in trackpad bound strictly to the physical MacBook screen across display-inspector switches, and isolates 10-second safety rollback HUD transactions per physical display",
+    "Control Center multi-display UI: 1-click split display switcher, hardware-aware MacBook vs. external monitor pose silhouette, and Target Display menus in both the right-click tray menu and General settings"
   ],
   "notes_zh": [
-    "彻底消除 90°/270° 旋转态触控板移动抖动与偏航：在旋转前精确抵消 SkyLight 底层 _EVGSetMouseLocation 的瞬移位移反向回灌分量",
-    "根治移动指针误触发系统「放大鼠标」（摇晃鼠标指针以定位）：统一拦截并同步钉死 Digitizer 与 Force Touch 压力等全部伴生事件（CGEventType 28–38）的旋转坐标",
-    "细分外接鼠标与非鼠标 HID 传感器（环境光、键盘、压力传感器等）识别边界，并加固修饰键/切应用时的连续笔画解耦恢复"
+    "多显示器拓扑与智能选屏：即使外接显示器被设为系统主屏幕，首次启动也默认优先选中笔记本内建显示屏，并按硬件 UUID 在热插拔与合盖切换间非破坏性记忆目标显示器",
+    "物理机身联动隔离与跨屏防误回滚：内建触控板始终严格跟随物理内建屏角度（切换查看或旋转外接屏绝不打断笔记本触控板联动），10 秒防翻车回滚事务独立绑定目标物理显示器",
+    "多屏交互升级：双屏连接时顶栏提供一键切屏胶囊并同屏展示各屏实时角度，选中外接屏自动切换独立显示器姿态图，右键托盘菜单与通用设置同步补齐「目标显示器」切换"
   ]
 }

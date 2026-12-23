@@ -10,6 +10,20 @@ struct GeneralSettingsTab: View {
 
         Form {
             Section(l10n.t("settings.general.quickToggle")) {
+                if coordinator.displays.count > 1 {
+                    Picker(
+                        l10n.t("settings.general.targetDisplay"),
+                        selection: Binding(
+                            get: { coordinator.selectedDisplayID },
+                            set: { coordinator.selectDisplay($0) }
+                        )
+                    ) {
+                        ForEach(coordinator.displays) { display in
+                            Text(l10n.displayMenuTitle(for: display)).tag(display.id)
+                        }
+                    }
+                }
+
                 Picker(l10n.t("settings.general.preferredAngle"), selection: $coordinator.preferredVerticalAngle) {
                     ForEach([SpinAngle.deg270, .deg90, .deg180], id: \.self) { angle in
                         Text("\(angle.label) (\(l10n.shortName(for: angle)))").tag(angle)
